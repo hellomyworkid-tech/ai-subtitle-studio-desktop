@@ -1,0 +1,33 @@
+name: 产品反馈 · Feedback
+description: 提出功能建议或描述使用问题。Share a suggestion or a problem.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **内容将公开显示。请用虚构例子，省略密钥、路径、字幕、视频和完整日志。**
+        This form is public. Use fictional examples and omit personal data.
+        [私密报告安全问题 · Report a security concern privately](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/security/advisories/new)
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台 · Platform
+      options:
+        - macOS
+        - Windows
+        - 其他或不限平台 · Other or any platform
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 使用场景 · Use case
+      description: 你希望完成什么，目前遇到了什么困难？What are you trying to do and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 期望结果 · Expected outcome
+      description: 可以用一句虚构的字幕举例。A fictional subtitle example is welcome.
+    validations:
+      required: true
