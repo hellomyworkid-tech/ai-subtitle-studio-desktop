@@ -1,0 +1,92 @@
+name: Windows x64 installer
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - name: Check distribution and notices
+        run: node --test tests/distribution.test.js tests/bundle-privacy.test.js tests/app_startup.test.js tests/app_icons.test.js
+      - name: Build NSIS installer
+        run: npm run dist:win-installer
+      - name: Install, verify notices and start the installed application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = @(Get-ChildItem release -File -Filter '*.exe')
+          if ($installer.Count -ne 1) { throw 'Expected exactly one NSIS installer.' }
+          $exe = $installer[0]
+          $target = Join-Path $env:RUNNER_TEMP 'installer-test\ai-subtitle-studio'
+          if (Test-Path $target) { throw 'Test path already exists.' }
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "/S /currentuser /D=$target" -PassThru
+          if (-not $p.WaitForExit(150000) -or $p.ExitCode -ne 0) { throw 'Installation failed.' }
+          $name = (Get-Content package.json -Raw | ConvertFrom-Json).build.productName
+          $binary = Join-Path $target "$name.exe"
+          if (!(Test-Path -LiteralPath $binary)) { throw 'Missing installed application.' }
+          $app = Join-Path $target 'resources/app'
+          $notices = [ordered]@{
+            'app/LICENSE' = 'LICENSE'
+            'app/NOTICE.md' = 'NOTICE.md'
+            'app/licenses/Feather-MIT.txt' = 'licenses/Feather-MIT.txt'
+            'app/licenses/Python-runtime.txt' = 'licenses/Python-runtime.txt'
+            'app/licenses/VideoCaptioner-GPL-3.0.txt' = 'licenses/VideoCaptioner-GPL-3.0.txt'
+            'licenses/Electron.txt' = 'node_modules/electron/dist/LICENSE'
+            'licenses/LICENSES.chromium.html' = 'node_modules/electron/dist/LICENSES.chromium.html'
+            'licenses/npm-runtime.txt' = "dist/$name/licenses/npm-runtime.txt"
+            'app/.uv-python/python/LICENSE.txt' = "dist/$name/.uv-python/python/LICENSE.txt"
+          }
+          foreach ($item in $notices.GetEnumerator()) {
+            $file = Join-Path "$target/resources" $item.Key
+            if ((Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath $item.Value).Hash) {
+              throw "Installed notice differs from its source: $($item.Key)"
+            }
+            Write-Host "Verified $($item.Key)"
+          }
+          node tools/audit-bundle.cjs $target
+          if ($LASTEXITCODE) { throw 'Installed file audit failed.' }
+          & "$app/.uv-python/python/python.exe" -I -B -c "import ssl, venv, sqlite3, sys; print(sys.version)"
+          if ($LASTEXITCODE) { throw 'Installed Python failed.' }
+          $env:PORT = '19577'
+          $desktop = Start-Process -FilePath $binary -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 45; $i++) {
+              Start-Sleep -Seconds 1
+              if ($desktop.HasExited) { throw 'Application exited during startup.' }
+              try {
+                $health = Invoke-RestMethod "http://127.0.0.1:$env:PORT/api/health" -TimeoutSec 3
+                if ($health.ok) { $ok = $true; break }
+              } catch { continue }
+            }
+            if (!$ok) { throw 'Application did not respond.' }
+            Write-Host 'Installed application passed the local health check.'
+          } finally {
+            if (!$desktop.HasExited) { Stop-Process -Id $desktop.Id }
+          }
+          $null = New-Item -ItemType Directory -Path artifact
+          Copy-Item -LiteralPath $exe.FullName -Destination 'artifact/AI-Subtitle-Studio-Setup-x64.exe'
+          $hash = (Get-FileHash $exe.FullName).Hash.ToLowerInvariant()
+          "$hash  AI-Subtitle-Studio-Setup-x64.exe" | Set-Content -Encoding ascii artifact/SHA256SUMS
+          Write-Host "Installer SHA-256 $hash"
+      - name: Save verified installer for testing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

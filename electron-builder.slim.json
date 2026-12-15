@@ -1,0 +1,83 @@
+{
+  "appId": "com.subtitle.studio",
+  "productName": "AI字幕工坊",
+  "asar": false,
+  "beforePack": "scripts/before-pack.js",
+  "afterPack": "scripts/afterpack-icon.js",
+  "publish": null,
+  "fileAssociations": [
+    {
+      "ext": [
+        "srt",
+        "ass",
+        "ssa"
+      ],
+      "name": "Subtitle file",
+      "role": "Editor"
+    }
+  ],
+  "directories": {
+    "output": "release-slim"
+  },
+  "files": [
+    "electron/**",
+    "server.js",
+    "local-llm.js",
+    "crisp-asr.js",
+    "index.html",
+    "app.js",
+    "styles.css",
+    "assets/app-icon*.png",
+    "assets/app-icon.ico",
+    "assets/app-icon.svg",
+    "LICENSE",
+    "NOTICE.md",
+    "licenses/*.txt",
+    "requirements-asr.txt",
+    "scripts/diarize_funasr.py",
+    "scripts/diarize_pyannote.py",
+    "scripts/download_online_video.py",
+    "scripts/download_pyannote_model.py",
+    "scripts/download_whisper_model.py",
+    "scripts/mlx_whisper_backend.py",
+    "scripts/transcribe.py",
+    "scripts/transcribe_funasr.py",
+    "package.json"
+  ],
+  "extraResources": [
+    {
+      "from": "dist/AI字幕工坊/.uv-python",
+      "to": "app/.uv-python"
+    },
+    {
+      "from": "build/desktop-data",
+      "to": "app/data",
+      "filter": [
+        "**/.keep"
+      ]
+    },
+    {
+      "from": "dist/AI字幕工坊/licenses",
+      "to": "licenses",
+      "filter": [
+        "npm-runtime.txt",
+        "Electron.txt",
+        "LICENSES.chromium.html"
+      ]
+    }
+  ],
+  "win": {
+    "target": [
+      "nsis"
+    ],
+    "icon": "assets/app-icon.ico",
+    "signAndEditExecutable": false
+  },
+  "nsis": {
+    "installerIcon": "assets/app-icon.ico",
+    "uninstallerIcon": "assets/app-icon.ico",
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "include": "scripts/nsis-dir-append.nsh"
+  }
+}

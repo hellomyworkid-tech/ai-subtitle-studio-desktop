@@ -77,3 +77,25 @@ Thumbs.db
 .claude/
 .codex/
 .agents/
+
+# Keep the empty data skeleton required by the builder.
+!build/desktop-data/
+!build/desktop-data/**/
+!build/desktop-data/**/.keep
+
+# Local packaging, diagnostics and model caches
+release-slim/
+.electron-builder-cache/
+.electron-cache/
+.hf-cache/
+.vc-reference/
+.pytest_cache/
+bug/
+docs/private/
+tests/fixtures/private/
+*.blob
+*.7z
+*.tar.gz
+*.db
+*.sqlite*
+*.tmp.*

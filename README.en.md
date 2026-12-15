@@ -12,7 +12,7 @@
   <a href="SECURITY.md">Security</a>
 </p>
 
-**Release status**　We are preparing the first public release. This repository currently contains project information and feedback channels. Application source code and installers are not yet available.
+**Development version 0.1.0**　Source is available under [GPL-3.0-only](LICENSE). No official installers have been released. See the [third-party notices](NOTICE.md) and [privacy guide](PRIVACY.md).
 
 ## Workflow
 
@@ -24,6 +24,14 @@ The development build lets you replay a line of dialogue, correct the transcript
 | Review | Replay individual cues, adjust text and timing, and optionally use AI proofreading |
 | Translate | Choose a local model or cloud provider and edit translations alongside the original |
 | Export | Save original, translated, or bilingual subtitles in SRT, ASS, or VTT format, or burn captions into video |
+
+## Build from source
+
+Use Node.js 22.12 or newer and npm. Run `npm ci`, `npm run check`, then `npm run electron`. Configure FFmpeg for media processing. Speech recognition engines and models may require additional downloads. Run `npm run test:unit` and `npm run test:smoke` to check the app.
+
+On Windows x64, run `npm run dist:win-installer` to build the NSIS installer. On Apple silicon, run `npm run dist:mac` to build an ad hoc signed DMG. Build on the target system. Both commands verify the Python runtime, collect license notices and check the application for local data before packaging. See the [build guide](README.md#构建桌面应用).
+
+The [manual Windows build](.github/workflows/windows.yml) installs the unsigned x64 test package on a clean runner, compares installed notices with their sources, starts the bundled Python interpreter and checks the app’s local service. Test artifacts expire after three days.
 
 ## Privacy and feedback
 

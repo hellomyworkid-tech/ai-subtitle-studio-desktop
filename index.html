@@ -1,0 +1,982 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- LLM calls go through the server.js proxy, so no third-party origins are needed. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'" />
+    <title>AI字幕工坊</title>
+    <link rel="icon" sizes="16x16" href="./assets/app-icon-16.png" type="image/png" />
+    <link rel="icon" sizes="32x32" href="./assets/app-icon-32.png" type="image/png" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app-shell" id="appShell">
+      <!-- Unified 48px Title, Breadcrumb & Inline Pipeline Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand">
+            <img class="brand-mark" src="./assets/app-icon-24.png" srcset="./assets/app-icon-48.png 2x" alt="" />
+            <div class="brand-text">
+              <strong>AI字幕工坊</strong>
+              <span>Studio</span>
+            </div>
+          </div>
+          <span class="topbar-sep" aria-hidden="true">/</span>
+          <div class="topbar-stage">
+            <p class="eyebrow">第一步</p>
+            <h1>导入视频</h1>
+          </div>
+        </div>
+
+        <section class="stepper" aria-label="workflow">
+          <div class="step active" id="stepImport" role="button" tabindex="0">
+            <span class="step-index">1</span>
+            <strong>导入视频</strong>
+          </div>
+          <span class="step-chevron" aria-hidden="true">›</span>
+          <div class="step" id="stepExtract" role="button" tabindex="0">
+            <span class="step-index">2</span>
+            <strong>识别字幕</strong>
+          </div>
+          <span class="step-chevron" aria-hidden="true">›</span>
+          <!-- #stepTranscribe is actually the translate step: clicking it opens the translate view. The id is kept to avoid churn. -->
+          <div class="step" id="stepTranscribe" role="button" tabindex="0">
+            <span class="step-index">3</span>
+            <strong>翻译校对</strong>
+          </div>
+          <span class="step-chevron" aria-hidden="true">›</span>
+          <div class="step" id="stepExport" role="button" tabindex="0">
+            <span class="step-index">4</span>
+            <strong>压制导出</strong>
+          </div>
+        </section>
+
+        <div class="top-actions">
+          <button class="engine-chip" type="button" id="topbarEngineChip" title="点击打开引擎与模型设置">
+            <span class="chip-dot"></span>
+            <span id="topbarEngineLabel">引擎就绪</span>
+          </button>
+          <button class="icon-pill-button" type="button" id="themeToggleButton" title="切换深色/浅色主题">
+            <svg class="icon-sun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+            <span id="themeToggleLabel">暗房</span>
+          </button>
+          <button class="settings-top-button" type="button" id="modelSettingsButton" title="引擎、模型与运行环境设置">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+            <span>设置</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Fixed-Viewport Middle Area: 56px Left Icon Rail + Workspace Column -->
+      <div class="app-body">
+        <aside class="sidebar" aria-label="main navigation">
+          <nav class="nav-section">
+            <button class="nav-item active" type="button" id="navImport" title="导入视频与字幕">
+              <span class="nav-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+              </span>
+              <span class="nav-label">导入</span>
+            </button>
+            <button class="nav-item" type="button" id="navSubtitles" title="字幕精修台">
+              <span class="nav-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+                  <line x1="6" y1="12" x2="18" y2="12"></line>
+                  <line x1="6" y1="16" x2="13" y2="16"></line>
+                </svg>
+              </span>
+              <span class="nav-label">字幕</span>
+            </button>
+            <button class="nav-item" type="button" id="navExports" title="样式预览与压制导出">
+              <span class="nav-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="23 7 16 12 23 17 23 7"></polygon>
+                  <rect x="1" y="5" width="15" height="14" rx="2"></rect>
+                </svg>
+              </span>
+              <span class="nav-label">导出</span>
+            </button>
+            <button class="nav-item" type="button" id="navSubtitleStyle" title="字幕样式设置">
+              <span class="nav-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="4 7 4 4 20 4 20 7"></polyline>
+                  <line x1="9" y1="20" x2="15" y2="20"></line>
+                  <line x1="12" y1="4" x2="12" y2="20"></line>
+                </svg>
+              </span>
+              <span class="nav-label">样式</span>
+            </button>
+            <button class="nav-item" type="button" id="navTasks" title="历史任务与批量队列">
+              <span class="nav-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9"></circle>
+                  <polyline points="12 7 12 12 15 15"></polyline>
+                </svg>
+              </span>
+              <span class="nav-label">记录</span>
+            </button>
+          </nav>
+
+          <div class="sidebar-footer">
+            <button class="rail-utility-btn active" type="button" id="railLogToggle" title="展开/收起底部全宽日志面板 (⌘J)">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="4 17 10 11 4 5"></polyline>
+                <line x1="12" y1="19" x2="20" y2="19"></line>
+              </svg>
+            </button>
+            <button class="rail-health-btn" type="button" id="envHealthButton" title="运行环境状态（点击查看详情）">
+              <span class="status-dot" id="railHealthDot"></span>
+            </button>
+          </div>
+        </aside>
+
+        <section class="workspace">
+          <!-- Upper Locked Viewport: Active Stage + Fixed Right Inspector -->
+          <section class="main-grid">
+            <section class="drop-zone" id="dropZone">
+              <input id="videoInput" type="file" accept="video/*,.wmv" hidden />
+              <input id="subtitleInput" type="file" accept=".srt,.ass,.ssa" multiple hidden />
+              <div class="drop-card">
+                <div class="drop-visual">
+                  <span class="upload-icon" aria-hidden="true">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                      <polyline points="17 8 12 3 7 8"></polyline>
+                      <line x1="12" y1="3" x2="12" y2="15"></line>
+                    </svg>
+                  </span>
+                </div>
+                <h2>拖拽视频或字幕到这里</h2>
+                <p>支持 MP4、MOV、MKV、AVI、WEBM、WMV 视频自动提取音频并识别字幕；也可直接导入 SRT、ASS、SSA 字幕文件进入翻译校对。</p>
+                <div class="drop-actions">
+                  <button class="primary-button" type="button" id="chooseButton">选择本地视频</button>
+                  <button class="secondary-button" type="button" id="batchChooseButton">批量处理视频</button>
+                  <button class="secondary-button" type="button" id="onlineImportButton">导入在线视频</button>
+                  <button class="secondary-button" type="button" id="subtitleImportButton">导入字幕文件</button>
+                </div>
+                <div class="drop-shortcuts">
+                  <span>支持拖拽多集视频或字幕</span>
+                  <span>·</span>
+                  <span>快捷键 <kbd>⌘J</kbd> 切换底部全宽日志</span>
+                </div>
+              </div>
+            </section>
+
+            <!-- Right Fixed-Width Studio Inspector -->
+            <aside class="inspect-panel">
+              <!-- Live 16:9 Cinema Subtitle Preview & WAV Audition -->
+              <div class="studio-preview-card" id="studioPreviewCard">
+                <div class="preview-card-head">
+                  <span class="preview-card-title">实时画面预览</span>
+                  <span class="preview-card-meta mono" id="studioPreviewMeta">等待字幕</span>
+                </div>
+                <div class="cinema-stage" id="studioPreviewStage">
+                  <div class="cinema-badge cinema-badge-left mono" id="studioPreviewRes">16:9 预览</div>
+                  <div class="cinema-badge cinema-badge-right hidden" id="studioPreviewSpeaker">
+                    <span class="spk-dot" id="studioPreviewSpeakerDot"></span>
+                    <span id="studioPreviewSpeakerLabel">说话人</span>
+                  </div>
+                  <div class="cinema-subs" id="studioPreviewSubs">
+                    <p class="cinema-sub-zh" id="studioPreviewTranslated">导入视频或字幕后，点击任意字幕行可实时预览样式</p>
+                    <p class="cinema-sub-src" id="studioPreviewSource">Live bilingual subtitle preview &amp; cue audition</p>
+                  </div>
+                </div>
+                <div class="preview-audio-bar">
+                  <button class="preview-play-btn" type="button" id="studioPreviewPlayBtn" title="试听当前字幕片段" disabled>
+                    <svg class="icon-play" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+                    <svg class="icon-pause hidden" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+                  </button>
+                  <div class="preview-track" id="studioPreviewTrack">
+                    <div class="preview-track-fill" id="studioPreviewProgress"></div>
+                  </div>
+                  <span class="preview-time mono" id="studioPreviewTime">--:--</span>
+                  <audio id="studioPreviewAudio" preload="none"></audio>
+                </div>
+              </div>
+
+              <!-- Media Metadata Card -->
+              <div class="inspect-media-body">
+                <div class="panel-header">
+                  <div class="media-title-group">
+                    <p class="eyebrow">媒体信息</p>
+                    <h2 id="fileTitle">尚未导入</h2>
+                  </div>
+                  <span class="pill" id="fileState">等待</span>
+                </div>
+
+                <dl class="meta-list">
+                  <div>
+                    <dt>大小</dt>
+                    <dd id="metaSize">--</dd>
+                  </div>
+                  <div>
+                    <dt>时长</dt>
+                    <dd id="metaDuration">--</dd>
+                  </div>
+                  <div>
+                    <dt>分辨率</dt>
+                    <dd id="metaResolution">--</dd>
+                  </div>
+                  <div>
+                    <dt>格式</dt>
+                    <dd id="metaType">--</dd>
+                  </div>
+                </dl>
+              </div>
+
+              <!-- setupStageWorkbench() inserts .side-settings-panel right before #nextButton -->
+              <button class="next-button" type="button" id="nextButton" disabled>进入音频提取</button>
+              <button class="secondary-button side-action-button hidden" type="button" id="retranslateButton">重新翻译</button>
+              <button class="secondary-button side-action-button hidden" type="button" id="openExportFolderButton">打开导出文件夹</button>
+            </aside>
+          </section>
+
+          <!-- Full-Width Resizable Bottom Console & Task Dock (Shared Across All Stages) -->
+          <section class="queue-panel" id="bottomLogDock" data-dock-tab="log">
+            <div class="log-resize-handle" id="logResizeHandle" role="separator" tabindex="0"
+              aria-label="控制台高度" aria-orientation="horizontal" aria-controls="bottomLogDock"
+              aria-valuemin="110" aria-valuemax="420" aria-valuenow="200" title="上下拖动或用方向键调整控制台高度"></div>
+            <div class="panel-header queue-header-sticky">
+              <div class="dock-header-left">
+                <div class="dock-tabs" role="tablist" aria-label="控制台视图">
+                  <button class="dock-tab active" type="button" id="dockTabLog" data-dock-tab="log">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+                      <polyline points="4 17 10 11 4 5"></polyline>
+                      <line x1="12" y1="19" x2="20" y2="19"></line>
+                    </svg>
+                    <span>运行日志</span>
+                  </button>
+                  <button class="dock-tab" type="button" id="dockTabBatch" data-dock-tab="batch">
+                    <span>批量队列</span>
+                    <span class="dock-badge hidden" id="dockBatchBadge">0</span>
+                  </button>
+                  <button class="dock-tab" type="button" id="dockTabHistory" data-dock-tab="history">
+                    <span>历史任务</span>
+                    <span class="dock-badge hidden" id="dockHistoryBadge">0</span>
+                  </button>
+                </div>
+
+                <!-- Inline Compact Active Task Strip -->
+                <div class="task-row hidden" id="taskRow">
+                  <div class="task-main">
+                    <div class="file-icon" aria-hidden="true">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                      </svg>
+                    </div>
+                    <div class="task-meta">
+                      <strong id="taskName">video.mp4</strong>
+                      <span id="taskDetail">已读取媒体信息</span>
+                    </div>
+                  </div>
+                  <div class="task-progress">
+                    <span id="taskStatus">导入完成</span>
+                    <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="panel-actions">
+                <button class="secondary-button danger-soft task-control-button hidden" type="button" id="taskStopButton">停止</button>
+                <button class="primary-button task-control-button hidden" type="button" id="taskResumeButton">继续</button>
+                <button class="secondary-button task-control-button hidden" type="button" id="taskRestartButton">重新开始</button>
+                <button class="ghost-mini-button" type="button" id="copyLogButton" title="复制当前日志到剪贴板">复制日志</button>
+                <button class="ghost-mini-button" type="button" id="cleanupButton">清理缓存</button>
+                <div class="dock-size-group" role="group" aria-label="日志区高度">
+                  <button class="dock-size-btn" type="button" data-dock-size="0">收起</button>
+                  <button class="dock-size-btn active" type="button" data-dock-size="200">标准</button>
+                  <button class="dock-size-btn" type="button" data-dock-size="340">加高</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="dock-body" id="dockBody">
+              <div class="task-warning hidden" id="taskWarning" role="alert"></div>
+              <div class="queue-empty" id="queueEmpty">导入视频或字幕后，这里会实时显示详细识别与翻译日志、任务进度和历史记录。</div>
+              <div class="task-log hidden" id="taskLog"></div>
+              <div class="batch-list hidden" id="batchList"></div>
+              <div class="recent-jobs hidden" id="recentJobs"></div>
+            </div>
+          </section>
+
+          <!-- Slim 28px Status Footer (Always Pinned Even When Log Dock Is Collapsed) -->
+          <footer class="status-footer">
+            <div class="status-footer-left">
+              <span class="footer-status-item" id="footerHealthItem">
+                <span class="footer-dot" id="footerHealthDot"></span>
+                <span id="footerRuntimeSummary">正在检测本地服务</span>
+              </span>
+              <span class="footer-sep" aria-hidden="true">·</span>
+              <span class="footer-status-item" id="footerGpuSummary">硬件加速检测中</span>
+              <span class="footer-sep" aria-hidden="true">·</span>
+              <span class="footer-status-item mono" id="footerEngineSummary">准备就绪</span>
+            </div>
+            <button class="footer-log-toggle" type="button" id="footerLogToggle">
+              <span id="footerLogLabel">收起日志面板</span>
+              <kbd>⌘J</kbd>
+            </button>
+          </footer>
+
+          <!-- Stage View: Subtitle Workbench (Moved into #stageWorkbench by setupStageWorkbench) -->
+          <section class="subtitle-panel hidden" id="subtitlePanel">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">字幕工作台</p>
+                <div class="subtitle-heading">
+                  <h2 id="subtitleTitle">识别结果</h2>
+                  <span class="pill subtle" id="subtitleCount">0</span>
+                </div>
+              </div>
+              <div class="panel-actions">
+                <button class="secondary-button hidden" type="button" id="saveSubtitlesButton">保存修改</button>
+              </div>
+            </div>
+
+            <!-- Studio Search & Speaker Filter Bar -->
+            <div class="subtitle-toolbar" id="subtitleToolbar">
+              <div class="subtitle-search-box">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input id="subtitleSearchInput" type="text" placeholder="搜索原文、译文或序号..." autocomplete="off" />
+                <button class="search-clear-btn hidden" type="button" id="subtitleSearchClear" title="清除搜索">×</button>
+              </div>
+              <div class="subtitle-speaker-filters" id="subtitleSpeakerFilters"></div>
+              <span class="subtitle-filter-meta mono" id="subtitleFilterMeta" role="status"></span>
+            </div>
+
+            <div class="subtitle-table-wrap">
+              <table class="subtitle-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>开始</th>
+                    <th>结束</th>
+                    <th>原文字幕</th>
+                    <th>译文</th>
+                  </tr>
+                </thead>
+                <tbody id="subtitleRows"></tbody>
+              </table>
+            </div>
+
+            <div class="download-section hidden" id="subtitleDownloadSection">
+              <div class="download-section-title">
+                <p class="eyebrow">快捷导出</p>
+                <h3>下载字幕文件</h3>
+              </div>
+              <div class="compact-download">
+                <label>
+                  <span>选择格式</span>
+                  <select id="subtitleDownloadSelect"></select>
+                </label>
+                <a class="primary-button download-button disabled" id="subtitleDownloadButton" href="#" download>下载字幕</a>
+                <button class="primary-button download-button hidden" type="button" id="batchDownloadButton">下载全部到文件夹</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Settings Slide-over Drawer (All 4 Tabs Accessible Anytime) -->
+          <div class="settings-backdrop hidden" id="settingsBackdrop"></div>
+          <section class="settings-panel hidden" id="settingsPanel" aria-label="settings drawer">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">工作台配置</p>
+                <h2>引擎与运行环境设置</h2>
+              </div>
+              <button class="secondary-button" type="button" id="closeSettingsButton">关闭</button>
+            </div>
+
+            <div class="settings-tabs" role="tablist" aria-label="settings sections">
+              <button class="settings-tab active" type="button" data-settings-tab="asr">语音识别</button>
+              <button class="settings-tab" type="button" data-settings-tab="llm">大模型翻译</button>
+              <button class="settings-tab" type="button" data-settings-tab="style">字幕样式</button>
+              <button class="settings-tab" type="button" data-settings-tab="runtime">运行环境</button>
+            </div>
+
+            <div class="settings-body">
+              <div class="settings-page" data-settings-page="asr">
+                <div class="settings-block">
+                  <div>
+                    <p class="eyebrow">语音识别</p>
+                    <h3>识别引擎与说话人分离</h3>
+                  </div>
+                  <div class="settings-grid drawer-grid">
+                    <label class="whisper-asr-field">
+                      <span>Whisper Model</span>
+                      <select id="asrModel"></select>
+                    </label>
+                    <div class="settings-button-row whisper-asr-field">
+                      <button class="secondary-button danger-soft" type="button" id="deleteAsrModelButton">删除当前模型</button>
+                    </div>
+                    <label>
+                      <span>源语言</span>
+                      <select id="asrLanguage">
+                        <option value="auto">自动检测</option>
+                        <option value="zh">中文</option>
+                        <option value="en">英语</option>
+                        <option value="ja">日语</option>
+                        <option value="ko">韩语</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span>识别引擎</span>
+                      <select id="asrChineseEngine">
+                        <option value="whisper">Whisper（全语言，默认）</option>
+                        <option value="cohere">Cohere Transcribe 2.0（14语高速，零PyTorch）</option>
+                        <option value="funasr">FunASR Paraformer（仅中文，更准）</option>
+                      </select>
+                      <small id="asrChineseEngineHint" class="setting-inline-hint warning" hidden>⚠ 仅适用于纯中文素材：中英混说（台词夹英文）会识别出错，请改用 Whisper；日/英/韩素材会自动改用 Whisper。首次使用需下载约 1GB 模型。</small>
+                    </label>
+                    <label class="cohere-asr-field hidden">
+                      <span>Cohere 语音模型</span>
+                      <select id="cohereAsrModel"></select>
+                    </label>
+                    <label class="settings-check-option cohere-asr-field hidden">
+                      <input id="cohereRetryWindows" type="checkbox" aria-describedby="cohereRetryHint" />
+                      <span>重试异常片段（实验）</span>
+                    </label>
+                    <small id="cohereRetryHint" class="setting-inline-hint cohere-asr-field hidden">将文字过少或反复重复的片段分成两段再识别一次。会增加耗时，建议复听新字幕。</small>
+                    <div class="settings-button-row cohere-asr-field hidden">
+                      <button class="secondary-button" type="button" id="downloadCohereAsrButton">下载模型</button>
+                      <button class="secondary-button" type="button" id="deleteCohereAsrButton">删除</button>
+                    </div>
+                    <p class="settings-note cohere-asr-field hidden" id="cohereAsrStatus">Cohere 语音模型：正在检查</p>
+                    <small class="setting-inline-hint cohere-asr-field hidden">支持中/英/日/韩/法/德/西等 14 种语言（支持自动检测），Apple Silicon / Vulkan GPU 极速识别，无需 Python；其余语种自动改用 Whisper。不支持专有名词热词偏置。</small>
+                    <label class="whisper-asr-field">
+                      <span>下载模型</span>
+                      <select id="downloadAsrModel">
+                        <option value="tiny">tiny</option>
+                        <option value="base">base</option>
+                        <option value="small">small</option>
+                        <option value="medium">medium</option>
+                        <option value="large-v2">large-v2</option>
+                        <option value="large-v3">large-v3</option>
+                      </select>
+                    </label>
+                    <div class="settings-button-row whisper-asr-field">
+                      <button class="secondary-button" type="button" id="refreshAsrModelsButton">刷新</button>
+                      <button class="primary-button" type="button" id="downloadAsrButton">下载</button>
+                    </div>
+                    <label>
+                      <span>运行设备</span>
+                      <select id="asrDevice">
+                        <option value="auto">自动</option>
+                        <option value="cpu">CPU</option>
+                        <option value="cuda">NVIDIA CUDA</option>
+                      </select>
+                    </label>
+                    <label class="whisper-asr-field">
+                      <span>计算精度</span>
+                      <select id="asrComputeType">
+                        <option value="auto">自动</option>
+                        <option value="int8">int8</option>
+                        <option value="float16">float16</option>
+                        <option value="float32">float32</option>
+                      </select>
+                    </label>
+                    <label class="whisper-asr-field">
+                      <span>VAD 语音过滤</span>
+                      <select id="asrVadFilter">
+                        <option value="on">开启（推荐）</option>
+                        <option value="off">关闭</option>
+                      </select>
+                    </label>
+                    <label class="whisper-asr-field">
+                      <span>VAD 阈值</span>
+                      <select id="asrVadThreshold">
+                        <option value="0.3">0.30</option>
+                        <option value="0.35">0.35</option>
+                        <option value="0.4" selected>0.40</option>
+                        <option value="0.45">0.45</option>
+                        <option value="0.5">0.50</option>
+                      </select>
+                    </label>
+                    <label class="whisper-asr-field">
+                      <span>VAD 方法</span>
+                      <select id="asrVadMethod">
+                        <option value="silero_v4">silero_v4</option>
+                      </select>
+                    </label>
+                    <label class="whisper-asr-field">
+                      <span>VAD 静音切分</span>
+                      <select id="asrVadSilence">
+                        <option value="500">500 ms</option>
+                        <option value="700">700 ms</option>
+                        <option value="1000">1000 ms</option>
+                        <option value="1500">1500 ms</option>
+                      </select>
+                    </label>
+                    <label class="whisper-asr-field">
+                      <span>单字时间戳</span>
+                      <select id="asrWordTimestamps">
+                        <option value="on">开启（推荐）</option>
+                        <option value="off">关闭</option>
+                      </select>
+                    </label>
+                    <label class="whisper-asr-field">
+                      <span>音频降噪</span>
+                      <select id="asrDenoiseMode">
+                        <option value="off">关闭</option>
+                        <option value="mdx-net">MDX-Net 人声增强（实验）</option>
+                      </select>
+                    </label>
+                    <label class="settings-check-option" id="asrDiarizeOption">
+                      <input id="asrDiarize" type="checkbox" checked />
+                      <span>说话人分离</span>
+                    </label>
+                    <label>
+                      <span>分离引擎</span>
+                      <select id="asrDiarizationEngine">
+                        <option value="funasr" selected>cam++（默认，免注册）</option>
+                        <option value="pyannote">pyannote（多人·近距短句更强，需 HF token）</option>
+                      </select>
+                    </label>
+                    <label class="hidden" id="asrDiarizeDeviceOption">
+                      <span>分离加速</span>
+                      <select id="asrDiarizeDevice">
+                        <option value="auto" selected>自动（N 卡用 CUDA，Apple 芯片用 GPU）</option>
+                        <option value="cpu">强制 CPU</option>
+                        <option value="cuda">强制 CUDA</option>
+                      </select>
+                    </label>
+                    <div class="hidden" id="asrHfTokenOption">
+                      <label>
+                        <span>HF Token</span>
+                        <input id="asrHfToken" type="password" autocomplete="off" placeholder="hf_...（只读 token）" />
+                      </label>
+                      <div class="settings-button-row credential-row" id="asrCredentialRow">
+                        <button class="secondary-button" type="button" id="asrCredentialAction" disabled>记住密钥</button>
+                        <button class="secondary-button hidden" type="button" id="asrCredentialForget">忘记密钥</button>
+                        <span class="settings-note inline-status" role="status" id="asrCredentialNote">默认仅本次使用，退出后清除。</span>
+                      </div>
+                      <p class="settings-note">首次下载请在 huggingface.co 接受 pyannote/speaker-diarization-3.1 与 pyannote/segmentation-3.0 条款，并使用只读令牌。令牌仅发送至官方站点，缓存完整时可留空。</p>
+                    </div>
+                    <label>
+                      <span>说话人数</span>
+                      <select id="asrMaxSpeakers">
+                        <option value="0" selected>自动估计（默认）</option>
+                        <option value="2">2</option>
+                        <option value="3">3</option>
+                        <option value="4">4</option>
+                        <option value="5">5</option>
+                        <option value="6">6</option>
+                        <option value="7">7</option>
+                        <option value="8">8</option>
+                      </select>
+                    </label>
+                    <div class="settings-button-row denoise-action hidden" id="denoiseAction">
+                      <button class="secondary-button" type="button" id="installDenoiseButton">安装 MDX-Net</button>
+                      <span class="settings-note inline-status" id="denoiseStatus">MDX-Net 状态：未检测</span>
+                    </div>
+                    <div class="settings-button-row" id="xxlEngineAction">
+                      <button class="secondary-button" type="button" id="downloadXxlEngineButton">下载 XXL 引擎</button>
+                      <span class="settings-note inline-status" id="xxlEngineStatus">XXL 引擎：未检测</span>
+                    </div>
+                    <small id="xxlEngineMissingHint" class="setting-inline-hint warning" hidden>⚠ Whisper 识别需要 XXL 引擎（约 1.4GB），未安装时无法开始识别。</small>
+                  </div>
+                  <p class="settings-note" id="asrModelStatus">正在检查本机模型</p>
+                </div>
+              </div>
+
+              <div class="settings-page hidden" data-settings-page="llm">
+                <div class="settings-block">
+                  <div>
+                    <p class="eyebrow">大模型</p>
+                    <h3>翻译与校正配置</h3>
+                  </div>
+                  <div class="settings-grid drawer-grid">
+                    <label>
+                      <span>供应商</span>
+                      <select id="llmProvider">
+                        <option value="local">本地模型（免费，本机运行）</option>
+                        <option value="gemini">Gemini</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="claude">Claude</option>
+                        <option value="openrouter">OpenRouter</option>
+                        <option value="openai-compatible">OpenAI Compatible</option>
+                        <option value="custom">Custom</option>
+                      </select>
+                    </label>
+                    <label class="local-llm-field hidden">
+                      <span>本地翻译模型</span>
+                      <select id="localLlmModel"></select>
+                    </label>
+                    <div class="settings-button-row local-llm-field hidden">
+                      <button class="secondary-button" type="button" id="downloadLocalLlmButton">下载模型</button>
+                      <button class="secondary-button" type="button" id="deleteLocalLlmButton">删除</button>
+                    </div>
+                    <p class="settings-note local-llm-field hidden" id="localLlmStatus">本地模型：正在检查</p>
+                    <small class="setting-inline-hint local-llm-field hidden">本地模型在本机运行，字幕内容不会上传。它只负责翻译，不做「识别文本校正」。切换到本地会保留已保存的云端配置。</small>
+                    <label>
+                      <span>API Key</span>
+                      <input id="llmApiKey" type="password" autocomplete="off" placeholder="sk-..." />
+                    </label>
+                    <label class="settings-check-option hidden" id="llmNoApiKeyOption">
+                      <input id="llmNoApiKey" type="checkbox" />
+                      <span>无需 API Key <small>仅本地模型/无鉴权端点</small></span>
+                    </label>
+                    <div class="settings-button-row credential-row" id="modelCredentialRow">
+                      <button class="secondary-button" type="button" id="modelCredentialAction" disabled>记住密钥</button>
+                      <button class="secondary-button hidden" type="button" id="modelCredentialForget">忘记密钥</button>
+                      <span class="settings-note inline-status" role="status" id="modelCredentialNote">默认仅本次使用，退出后清除。</span>
+                    </div>
+                    <label class="settings-check-option" id="llmSkipMusicTranslationOption">
+                      <input id="llmSkipMusicTranslation" type="checkbox" />
+                      <span>音乐段跳过翻译（保留原文）</span>
+                    </label>
+                    <label>
+                      <span>Base URL</span>
+                      <input id="llmBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
+                    </label>
+                    <label>
+                      <span>Model</span>
+                      <div class="model-picker">
+                        <input id="llmModel" type="text" autocomplete="off" placeholder="gpt-4o-mini" />
+                        <button class="secondary-button" type="button" id="refreshLlmModelsButton">获取模型</button>
+                        <div class="model-suggestions hidden" id="llmModelSuggestions"></div>
+                      </div>
+                      <datalist id="llmModelOptions"></datalist>
+                    </label>
+                    <label>
+                      <span>目标语言</span>
+                      <select id="targetLanguage">
+                        <option value="zh-CN">中文</option>
+                        <option value="en">英语</option>
+                        <option value="ja">日语</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span>每批条数（参数大速度快但易失败，建议10-20）</span>
+                      <input id="translationBatchSize" type="number" min="1" max="100" value="30" />
+                    </label>
+                    <label>
+                      <span>识别文本校正</span>
+                      <select id="asrCorrectionMode">
+                        <option value="standard">标准校正</option>
+                        <option value="conservative">保守校正</option>
+                        <option value="off">关闭</option>
+                      </select>
+                    </label>
+                  </div>
+                  <label class="glossary-field">
+                    <span>术语库</span>
+                    <textarea id="translationGlossary" rows="4" placeholder="OpenAI = OpenAI&#10;Subtitle Studio = 字幕工坊"></textarea>
+                  </label>
+                </div>
+              </div>
+
+              <div class="settings-page hidden" data-settings-page="style">
+                <div class="settings-block">
+                  <div>
+                    <p class="eyebrow">字幕样式</p>
+                    <h3>字体、配色与显示时长</h3>
+                  </div>
+                  <div class="settings-grid drawer-grid">
+                    <label>
+                      <span>字体</span>
+                      <select id="subtitleFont">
+                        <option value="Microsoft YaHei">Microsoft YaHei</option>
+                        <option value="Microsoft JhengHei">Microsoft JhengHei</option>
+                        <option value="SimHei">SimHei</option>
+                        <option value="SimSun">SimSun</option>
+                        <option value="Arial">Arial</option>
+                        <option value="Arial Unicode MS">Arial Unicode MS</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span>主字幕字号</span>
+                      <input id="subtitleFontSize" type="number" min="20" max="96" value="42" />
+                    </label>
+                    <label>
+                      <span>双语副字幕字号</span>
+                      <input id="subtitleSecondaryFontSize" type="number" min="16" max="96" value="30" />
+                    </label>
+                    <label>
+                      <span>描边</span>
+                      <input id="subtitleOutline" type="number" min="0" max="8" value="2" />
+                    </label>
+                    <label>
+                      <span>阴影</span>
+                      <input id="subtitleShadow" type="number" min="0" max="6" value="0" />
+                    </label>
+                    <label>
+                      <span>底部间距</span>
+                      <input id="subtitleMarginV" type="number" min="0" max="200" value="15" />
+                    </label>
+                    <label>
+                      <span>原文颜色</span>
+                      <input id="subtitleSourceColor" type="color" value="#ffffff" />
+                    </label>
+                    <label>
+                      <span>译文颜色</span>
+                      <input id="subtitleTranslatedColor" type="color" value="#ffff00" />
+                    </label>
+                    <label title="开启说话人分离后，每个人用一种颜色；只影响导出的字幕文件和压制">
+                      <span>说话人颜色</span>
+                      <select id="subtitleSpeakerColors">
+                        <option value="both" selected>两行都按说话人上色（默认）</option>
+                        <option value="translated">只给译文上色，原文用原文颜色</option>
+                        <option value="off">不按说话人上色</option>
+                      </select>
+                    </label>
+                    <label class="settings-check-option" title="只影响导出的字幕文件和压制，不改变字幕表中的时间">
+                      <input id="subtitleDisplayTiming" type="checkbox" checked />
+                      <span>智能显示时长（过短字幕延长至可读、消除闪烁）</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-page hidden" data-settings-page="runtime">
+                <div class="settings-block">
+                  <div>
+                    <p class="eyebrow">系统状态</p>
+                    <h3>运行环境概览</h3>
+                  </div>
+                  <div class="runtime-card">
+                    <span class="status-dot"></span>
+                    <div class="runtime-card-body">
+                      <strong>本地服务与硬件加速</strong>
+                      <div class="runtime-status-grid">
+                        <span>FFmpeg: <b id="runtimeStatus">检测中</b></span>
+                        <span>GPU: <b id="headerGpuStatus">检测中</b></span>
+                        <span>CUDA: <b id="headerCudaStatus">检测中</b></span>
+                      </div>
+                      <div class="runtime-actions">
+                        <button type="button" id="checkFfmpegButton">检测 FFmpeg</button>
+                        <button type="button" id="installFfmpegButton">安装 FFmpeg</button>
+                        <button type="button" id="headerCheckCudaButton">检测 CUDA</button>
+                        <button type="button" id="headerInstallCudaButton">安装 CUDA</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="settings-block">
+                  <div>
+                    <p class="eyebrow">CUDA</p>
+                    <h3>NVIDIA CUDA</h3>
+                  </div>
+                  <div class="settings-inline-actions">
+                    <p class="settings-note" id="cudaStatus">正在检查 CUDA 环境</p>
+                    <button class="secondary-button" type="button" id="checkCudaButton">检查 CUDA</button>
+                    <button class="secondary-button danger-soft" type="button" id="installCudaButton">安装 CUDA</button>
+                  </div>
+                </div>
+                <div class="settings-block">
+                  <div>
+                    <p class="eyebrow">FFmpeg</p>
+                    <h3>视频处理</h3>
+                  </div>
+                  <div class="settings-inline-actions">
+                    <p class="settings-note" id="settingsFfmpegStatus">检测中</p>
+                    <button class="secondary-button" type="button" id="settingsCheckFfmpegButton">检测 FFmpeg</button>
+                    <button class="secondary-button danger-soft" type="button" id="settingsInstallFfmpegButton">安装 FFmpeg</button>
+                  </div>
+                </div>
+                <section class="settings-block software-notices" aria-labelledby="softwareNoticesTitle">
+                  <h3 id="softwareNoticesTitle">软件许可与第三方声明</h3>
+                  <p class="settings-note">© 2026 AI 字幕工坊贡献者。你可以依照 GNU GPL 第 3 版（仅第 3 版）修改和再分发本软件。在法律允许的范围内，本软件不提供担保。</p>
+                  <details id="projectLicense"><summary>GNU GPL 第 3 版全文</summary><pre tabindex="0" aria-label="GPL 许可全文"></pre></details>
+                  <details id="projectNotices"><summary>组件来源与修改说明</summary><pre tabindex="0" aria-label="组件来源与修改说明"></pre></details>
+                  <details id="featherLicense"><summary>Feather 图标许可</summary><pre tabindex="0" aria-label="Feather 图标许可"></pre></details>
+                  <details id="pythonLicense"><summary>Python 运行时及依赖许可</summary><pre tabindex="0" aria-label="Python 运行时及依赖许可"></pre></details>
+                  <details id="videoCaptionerLicense"><summary>VideoCaptioner 原始许可</summary><pre tabindex="0" aria-label="VideoCaptioner 原始许可"></pre></details>
+                </section>
+              </div>
+            </div>
+
+            <div class="settings-actions">
+              <button class="secondary-button" type="button" id="testModelButton">测试配置</button>
+              <button class="primary-button" type="button" id="saveSettingsButton">保存配置</button>
+            </div>
+            <p class="settings-note">保存配置不会记住密钥。需要长期保存时，请在对应的密钥旁点击“记住密钥”。</p>
+            <p class="settings-note hidden" role="alert" id="credentialWarning"></p>
+            <p class="settings-note" id="settingsStatus" role="status"></p>
+          </section>
+
+          <!-- Stage View: Export & Live Style Preview (Moved into #stageWorkbench by setupStageWorkbench) -->
+          <div class="export-backdrop hidden" id="exportBackdrop"></div>
+          <section class="export-panel hidden" id="exportPanel" aria-label="export drawer">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">导出中心</p>
+                <div class="subtitle-heading">
+                  <h2>样式预览与压制导出</h2>
+                  <span class="pill subtle" id="exportStatus">等待字幕</span>
+                </div>
+              </div>
+              <div class="panel-actions">
+                <button class="secondary-button" type="button" id="closeExportButton">关闭</button>
+              </div>
+            </div>
+
+            <!-- Live 16:9 Burn-in Preview Stage -->
+            <div class="export-preview-section" id="exportPreviewSection">
+              <div class="preview-card-head">
+                <span class="preview-card-title">实时压制效果预览</span>
+                <span class="preview-card-meta mono" id="exportPreviewStyleBadge">42px / 30px · 描边 2</span>
+              </div>
+              <div class="cinema-stage cinema-stage-lg" id="exportPreviewStage">
+                <div class="cinema-badge cinema-badge-left mono" id="exportPreviewTime">00:00:00.00</div>
+                <div class="cinema-badge cinema-badge-right hidden" id="exportPreviewSpeaker">
+                  <span class="spk-dot" id="exportPreviewSpeakerDot"></span>
+                  <span id="exportPreviewSpeakerLabel">说话人</span>
+                </div>
+                <div class="cinema-subs">
+                  <p class="cinema-sub-zh" id="exportPreviewTranslated">实时调整下方字号、描边、颜色和说话人配色，此处立即预览压制效果</p>
+                  <p class="cinema-sub-src" id="exportPreviewSource">Adjust font size, outline, colors, and speaker styling below</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="export-controls">
+              <label>
+                <span>压制使用字幕</span>
+                <select id="subtitleMode">
+                  <option value="bilingual">双语 ASS（默认）</option>
+                  <option value="translated">仅译文 ASS</option>
+                </select>
+              </label>
+              <label>
+                <span>画质 CRF</span>
+                <input id="exportCrf" type="number" min="16" max="32" value="23" />
+              </label>
+              <label>
+                <span>编码速度</span>
+                <select id="exportPreset">
+                  <option value="veryfast">Veryfast</option>
+                  <option value="fast">Fast</option>
+                  <option value="medium">Medium</option>
+                </select>
+              </label>
+              <label class="export-folder-field">
+                <span>导出文件夹</span>
+                <div class="path-picker">
+                  <input id="exportOutputDir" type="text" readonly placeholder="默认：data/exports" />
+                  <button class="secondary-button" type="button" id="chooseExportFolderButton">选择</button>
+                  <button class="secondary-button" type="button" id="resetExportFolderButton">默认</button>
+                </div>
+              </label>
+            </div>
+            <!-- setupStageWorkbench() inserts styleSettingsBlock right after .export-controls -->
+            <label class="export-cleanup-option">
+              <input id="cleanupAfterExport" type="checkbox" />
+              <span>导出成功后清理该任务的上传视频副本和 WAV 音频</span>
+            </label>
+            <div class="preflight-list" id="exportPreflight"></div>
+            <div class="download-section compact">
+              <div>
+                <p class="eyebrow">导出视频</p>
+                <h3>压制完成后的视频</h3>
+              </div>
+              <p>压制完成后，这里会显示最终 MP4 视频结果。</p>
+            </div>
+            <div class="result-list" id="resultList"></div>
+          </section>
+        </section>
+      </div>
+    </main>
+
+    <!-- Confirm Dialog -->
+    <div class="app-modal-backdrop hidden" id="appConfirmBackdrop" aria-hidden="true">
+      <section class="app-modal" role="dialog" aria-modal="true" aria-labelledby="appConfirmTitle">
+        <button class="app-modal-close" type="button" id="appConfirmClose" aria-label="Close">&times;</button>
+        <div class="app-modal-mark" id="appConfirmMark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="12" y1="8" x2="12" y2="12"></line>
+            <line x1="12" y1="16" x2="12.01" y2="16"></line>
+          </svg>
+        </div>
+        <div class="app-modal-body">
+          <p class="eyebrow" id="appConfirmEyebrow">操作提示</p>
+          <h2 id="appConfirmTitle">需要确认</h2>
+          <p id="appConfirmMessage"></p>
+          <p class="app-modal-detail" id="appConfirmDetail"></p>
+        </div>
+        <div class="app-modal-actions">
+          <button class="secondary-button" type="button" id="appConfirmSecondary">取消</button>
+          <button class="secondary-button hidden" type="button" id="appConfirmAlternate"></button>
+          <button class="primary-button" type="button" id="appConfirmPrimary">确定</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Online Video Import Modal -->
+    <div class="app-modal-backdrop hidden" id="onlineImportBackdrop" aria-hidden="true">
+      <section class="app-modal online-import-modal" role="dialog" aria-modal="true" aria-labelledby="onlineImportTitle">
+        <button class="app-modal-close" type="button" id="onlineImportClose" aria-label="Close">&times;</button>
+        <div class="app-modal-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+          </svg>
+        </div>
+        <div class="app-modal-body">
+          <p class="eyebrow">在线视频</p>
+          <h2 id="onlineImportTitle">导入在线视频</h2>
+          <p>使用 yt-dlp 下载视频，完成后会自动作为当前视频导入。</p>
+          <div class="online-import-form">
+            <label>
+              <span>在线地址</span>
+              <input id="onlineVideoUrl" type="url" placeholder="https://..." autocomplete="off" />
+            </label>
+            <label>
+              <span>保存目录</span>
+              <div class="folder-input-row">
+                <input id="onlineVideoOutputDir" type="text" placeholder="默认：data/online-videos" />
+                <button class="secondary-button" type="button" id="chooseOnlineVideoFolderButton">选择</button>
+              </div>
+            </label>
+            <div class="online-import-grid">
+              <label>
+                <span>清晰度</span>
+                <select id="onlineVideoQuality">
+                  <option value="best">最佳质量</option>
+                  <option value="1080">1080p</option>
+                  <option value="720">720p</option>
+                  <option value="small">最低体积</option>
+                </select>
+              </label>
+              <label>
+                <span>代理</span>
+                <input id="onlineVideoProxy" type="text" placeholder="http://127.0.0.1:7890" autocomplete="off" />
+              </label>
+            </div>
+            <label>
+              <span>Cookies 文件</span>
+              <div class="folder-input-row">
+                <input id="onlineVideoCookies" type="text" placeholder="可选：cookies.txt" />
+                <button class="secondary-button" type="button" id="chooseOnlineVideoCookiesButton">选择</button>
+              </div>
+            </label>
+            <p class="form-hint" id="onlineImportStatus">建议选择磁盘空间充足的目录。</p>
+          </div>
+        </div>
+        <div class="app-modal-actions">
+          <button class="secondary-button" type="button" id="updateYtDlpButton">更新 yt-dlp</button>
+          <button class="secondary-button" type="button" id="onlineImportCancel">取消</button>
+          <button class="primary-button" type="button" id="onlineImportStart">开始下载并导入</button>
+        </div>
+      </section>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

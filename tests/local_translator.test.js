@@ -1,0 +1,326 @@
+// Local translation models (Hy-MT2) get their own request format instead of
+// the cloud rule list: the batch as Hy-MT2's structured-data JSON, cues that
+// cut one sentence apart joined by " ||| " so the sentence is translated
+// whole, and the translation cut back per cue. Regression case:
+// without the joining, a mid-word cut (耐えられな|くなった) got the whole
+// sentence in the first cue and a repeat or a stray "。" in the second.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+
+const APP_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "local-translator-data-"));
+process.env.SUBTITLE_NO_LISTEN = "1";
+process.env.APP_DATA_DIR = APP_DATA_DIR;
+
+const server = require("../server.js");
+
+function cue(id, start, end, sourceText) {
+  return { id, start, end, sourceText, translatedText: "" };
+}
+
+const SAMPLE_CUES = [
+  cue(13, "00:00:36,000", "00:00:40,598", "繰り返し強く罵られて、誰も耐えられな"),
+  cue(14, "00:00:40,598", "00:00:42,507", "くなった。"),
+  cue(15, "00:00:42,507", "00:00:43,320", "僕じゃ"),
+  cue(16, "00:00:43,380", "00:00:45,480", "包丁からも別の指紋を見つけたんだ！"),
+  cue(23, "00:01:08,117", "00:01:12,914", "未決勾留期間のうち30日を合計に"),
+  cue(24, "00:01:12,914", "00:01:13,851", "算入する。"),
+  cue(37, "00:02:54,430", "00:02:55,150", "案内係です"),
+  cue(38, "00:02:58,170", "00:03:01,170", "向こうの方に地図を渡して差し上げたらどうですかと"),
+  cue(75, "00:05:20,730", "00:05:22,597", "青い屋根の家で暮らしてるん"),
+  cue(76, "00:05:22,597", "00:05:22,890", "ですよ。")
+];
+
+test("cues that cut one sentence apart form one unit; a full next sentence or a pause does not join", () => {
+  const units = server.groupLocalTranslatorUnits(SAMPLE_CUES).map((unit) => unit.map((index) => SAMPLE_CUES[index].id));
+  assert.deepEqual(units, [[13, 14], [15], [16], [23, 24], [37], [38], [75, 76]]);
+});
+
+test("Latin-script cues join only before a short sentence-ending tail", () => {
+  const units = server.groupLocalTranslatorUnits([
+    cue(1, "00:00:01,000", "00:00:02,000", "I think that"),
+    cue(2, "00:00:02,100", "00:00:03,000", "we should go."),
+    cue(3, "00:00:03,100", "00:00:04,000", "Wait"),
+    cue(4, "00:00:04,100", "00:00:05,000", "I need to find my keys first.")
+  ]);
+  assert.deepEqual(units, [[0, 1], [2], [3]]);
+});
+
+test("batches never split a unit", () => {
+  const batches = server.chunkLocalTranslatorBatches(SAMPLE_CUES, 3).map((batch) => batch.map((segment) => segment.id));
+  assert.deepEqual(batches, [[13, 14, 15], [16, 23, 24], [37, 38], [75, 76]]);
+});
+
+test("the prompt is Hy-MT2's structured-data template plus only the glossary terms that occur", () => {
+  const prompt = server.buildLocalTranslatorPrompt(
+    { 66: "今回の協力は、星空研究所、P&G" },
+    "zh-CN",
+    "星空研究所 → 星空研究所\n北風社 = 北风社\nP&G：宝洁"
+  );
+  assert.match(prompt, /^参考下面的翻译：\n星空研究所 翻译成 星空研究所\nP&G 翻译成 宝洁\n/);
+  assert.doesNotMatch(prompt, /北風社/);
+  assert.match(prompt, /将下方 \{"66":"今回の協力は、星空研究所、P&G"\} 中的 JSON 格式数据翻译为 中文。/);
+  assert.match(prompt, /「\|\|\|」是字幕分条符/);
+  assert.match(server.buildLocalTranslatorPrompt({ 1: "x" }, "en", "", { inlineData: false }), /将下方的 JSON 格式数据翻译为 英语。/);
+});
+
+test("near-JSON answers parse by key: 」 for a quote, missing commas, an echoed prompt after the answer", () => {
+  const keys = ["84", "85", "86", "87"];
+  const sloppy = '{"84":"当然。」,"85":"一审的判决是不公正的。","86":"间接证据而已，""87":"被迫说的……"}';
+  assert.deepEqual(server.parseLocalTranslatorObject(sloppy, keys), {
+    84: "当然。", 85: "一审的判决是不公正的。", 86: "间接证据而已，", 87: "被迫说的……"
+  });
+  const echoed = '{"39":"为什么？","40":"为什么啊..."} 中的 JSON 格式数据翻译为中文。 # 严格约束 1. **结构锁定** # 数据输入 {"39":"なんで?","40":"なんでって..."}';
+  assert.deepEqual(server.parseLocalTranslatorObject(echoed, ["39", "40"]), { 39: "为什么？", 40: "为什么啊..." });
+  const echoedLoose = '{"39":"为什么？", "40":"为什么啊...} 中的 JSON 格式数据翻译为中文。\n# 严格约束';
+  assert.equal(server.parseLocalTranslatorObject(echoedLoose, ["39", "40"])[40], "为什么啊...");
+});
+
+test("a unit's translation goes back per cue: the model's separators, else a cut at punctuation or a word", () => {
+  const split = (value, parts) => server.splitLocalTranslatorUnit(value, parts, "zh-CN");
+  assert.deepEqual(split("我就住在蓝色屋顶的房子里 ||| 呀。", ["青い屋根の家で暮らしてるん", "ですよ。"]), ["我就住在蓝色屋顶的房子里", "呀。"]);
+  // The whole sentence went into the first part and the tail repeated it.
+  assert.deepEqual(
+    split("屡次受到辱骂，谁都已经无法再忍受了。 ||| 再也受不了了。", ["繰り返し強く罵られて、誰も耐えられな", "くなった。"]),
+    ["屡次受到辱骂，谁都已经无法再", "忍受了。"]
+  );
+  // A part that is only punctuation is no part.
+  assert.deepEqual(
+    split("屡次受到辱骂，谁都已经无法再忍受了 ||| 。", ["繰り返し強く罵られて、誰も耐えられな", "くなった。"]),
+    ["屡次受到辱骂，谁都已经无法再", "忍受了。"]
+  );
+  // No separator at all: cut at the punctuation nearest the source ratio.
+  assert.deepEqual(split("我是向导。我是说把地图给那位怎么样", ["案内係です", "向こうの方に地図を渡して差し上げたらどうですかと"]), ["我是向导。", "我是说把地图给那位怎么样"]);
+  assert.deepEqual(server.splitLocalTranslatorUnit("不是我", ["僕じゃ"], "zh-CN"), ["不是我"]);
+});
+
+function startFakeModel(answer) {
+  const requests = [];
+  const fake = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const payload = JSON.parse(body);
+      requests.push({ payload, auth: req.headers.authorization });
+      const content = answer(payload.messages[0].content, requests.length);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
+    });
+  });
+  return new Promise((resolve) => fake.listen(0, "127.0.0.1", () => resolve({ fake, requests, baseUrl: `http://127.0.0.1:${fake.address().port}/v1` })));
+}
+
+function localConfig(baseUrl, extra = {}) {
+  return {
+    ...server.normalizeLlmConfig({ provider: "local", model: "hy-mt2-7b", batchSize: 10, ...extra }, "zh-CN"),
+    baseUrl,
+    apiKey: "k",
+    localParallel: 2
+  };
+}
+
+test("translateWithProvider sends Hy-MT2 requests and maps the answer back per cue", async () => {
+  const { fake, requests, baseUrl } = await startFakeModel((prompt) => {
+    const data = JSON.parse(prompt.slice(prompt.lastIndexOf("# 数据输入\n") + "# 数据输入\n".length));
+    const out = {};
+    for (const [key, value] of Object.entries(data)) {
+      out[key] = value.split(" ||| ").map((part, index) => `译${key}-${index}`).join(" ||| ");
+    }
+    return JSON.stringify(out);
+  });
+  const config = localConfig(baseUrl);
+  const result = await server.translateWithProvider(SAMPLE_CUES, "zh-CN", config);
+  fake.close();
+  assert.deepEqual(result.map((segment) => segment.translatedText), [
+    "译13-0", "译13-1", "译15-0", "译16-0", "译23-0", "译23-1", "译37-0", "译38-0", "译75-0", "译75-1"
+  ]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].auth, "Bearer k");
+  assert.equal(requests[0].payload.temperature, 0.2);
+  assert.equal(requests[0].payload.top_k, 20);
+  assert.match(requests[0].payload.messages[0].content, /"13":"繰り返し強く罵られて、誰も耐えられな \|\|\| くなった。"/);
+});
+
+test("cues the model left out are retried; what came back is kept", async () => {
+  const { fake, requests, baseUrl } = await startFakeModel((prompt, call) => {
+    const data = JSON.parse(prompt.slice(prompt.lastIndexOf("# 数据输入\n") + "# 数据输入\n".length));
+    const out = {};
+    for (const key of Object.keys(data)) {
+      if (call > 1 || key !== "16") {
+        out[key] = data[key].split(" ||| ").map(() => `译${key}`).join(" ||| ");
+      }
+    }
+    return JSON.stringify(out);
+  });
+  const result = await server.translateWithProvider(SAMPLE_CUES.slice(0, 4), "zh-CN", localConfig(baseUrl));
+  fake.close();
+  assert.deepEqual(result.map((segment) => segment.translatedText), ["译13", "译13", "译15", "译16"]);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].payload.messages[0].content, /"16":"包丁からも/);
+  assert.doesNotMatch(requests[1].payload.messages[0].content, /"13"/);
+});
+
+test("a local translation model skips the steps it cannot do; cloud models keep them", () => {
+  const local = server.normalizeLlmConfig({ provider: "local", model: "hy-mt2-7b" });
+  assert.equal(server.isLocalTranslationModel(local), true);
+  assert.equal(server.canUseLlmSemanticSegmentation(local), false, "no boundary repair / LLM split / correction");
+  assert.equal(server.canExtractAutoGlossary(local), true, "7B extracts the auto glossary");
+  assert.equal(server.canExtractAutoGlossary(server.normalizeLlmConfig({ provider: "local", model: "hy-mt2-1.8b" })), false);
+  const cloud = server.normalizeLlmConfig({ provider: "gemini", apiKey: "x", model: "gemini-3-flash-preview" });
+  assert.equal(server.isLocalTranslationModel(cloud), false);
+  assert.equal(server.canUseLlmSemanticSegmentation(cloud), true);
+});
+
+test("the old Ollama-style local settings move to a catalog model; concurrency follows the server's slots", () => {
+  const migrated = server.normalizeLlmConfig({ provider: "local", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" });
+  assert.match(migrated.model, /^hy-mt2-/);
+  assert.equal(migrated.baseUrl, "");
+  assert.equal(server.getTranslationConcurrency({ ...migrated, localParallel: 4 }), 4);
+});
+
+test("correction with a local translation model keeps the transcript and says why", async () => {
+  const transcriptDir = path.join(APP_DATA_DIR, "transcripts");
+  fs.mkdirSync(transcriptDir, { recursive: true });
+  const srt = path.join(transcriptDir, "local-correct.srt");
+  fs.writeFileSync(srt, "1\n00:00:01,000 --> 00:00:02,000\n星見の、案内だ。\n\n2\n00:00:03,000 --> 00:00:04,000\n有線?\n", "utf8");
+  const { Readable } = require("node:stream");
+  const req = Readable.from([Buffer.from(JSON.stringify({ file: "data/transcripts/local-correct.srt", llmConfig: { provider: "local", model: "hy-mt2-7b" }, mode: "standard" }))]);
+  req.headers = { "content-type": "application/json", "x-task-id": "local-correct" };
+  let status = 0;
+  let body = "";
+  await server.handleCorrectTranscript(req, { writeHead(code) { status = code; }, end(text) { body = text; } });
+  const result = JSON.parse(body);
+  assert.equal(status, 200, body);
+  assert.equal(result.mode, "off");
+  assert.deepEqual(result.segments.map((segment) => segment.sourceText), ["星見の、案内だ。", "有線?"]);
+  const log = fs.readFileSync(path.join(APP_DATA_DIR, "logs", "task-local-correct.log"), "utf8");
+  assert.match(log, /本地翻译模型只负责翻译：跳过 AI 校正和断句修复/);
+});
+
+// llama-server answers "Compute error." when the GPU runs out of memory (seen
+// with a second big model loaded). Retrying cannot help, and that text tells
+// the user nothing about what to do.
+test("a local model out of GPU memory stops with advice instead of the raw error", async () => {
+  const requests = [];
+  const fake = http.createServer((req, res) => {
+    requests.push(req.url);
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: 500, message: "Compute error.", type: "server_error" } }));
+    });
+  });
+  fake.unref();
+  await new Promise((resolve) => fake.listen(0, "127.0.0.1", resolve));
+  const config = localConfig(`http://127.0.0.1:${fake.address().port}/v1`);
+  await assert.rejects(server.translateWithProvider(SAMPLE_CUES.slice(0, 3), "zh-CN", config), (error) => {
+    assert.match(error.message, /本地模型内存不足/);
+    assert.match(error.message, /换小一档的模型/);
+    return true;
+  });
+  fake.close();
+  assert.equal(requests.length, 1, "no retries that cannot help");
+});
+
+test("Windows Vulkan OOM and missing-driver errors are explained in Chinese too", () => {
+  assert.equal(typeof server.explainLocalModelError, "function");
+  for (const raw of [
+    "本地模型启动失败（llama-server 已退出）。\nggml_vulkan: Device memory allocation of size 18236702880 failed.",
+    "ggml_vulkan: ErrorOutOfDeviceMemory (VK_ERROR_OUT_OF_DEVICE_MEMORY)",
+    "failed to allocate Vulkan0 buffer",
+    "terminate called after throwing an instance of 'std::bad_alloc'"
+  ]) {
+    const explained = server.explainLocalModelError(new Error(raw));
+    assert.match(explained.message, /本地模型内存不足/, raw);
+  }
+  const missingDriver = server.explainLocalModelError(new Error("The code execution cannot proceed because vulkan-1.dll was not found."));
+  assert.match(missingDriver.message, /Vulkan 显卡驱动/);
+  const source = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
+  const prepareFn = source.match(/async function prepareLocalLlmConfig\([\s\S]*?\r?\n}\r?\n/)[0];
+  assert.match(prepareFn, /explainLocalModelError/, "startup failures should also pass through explainLocalModelError");
+  const dlFn = source.match(/async function handleDownloadLocalLlm\([\s\S]*?\r?\n}\r?\n/)[0];
+  assert.match(dlFn, /extractZipWithPowerShellAsync/, "Windows zip extraction should not block the event loop");
+});
+
+test("similar translations preserve contrasts, names, numbers and the entire third cue", () => {
+  const check = (parts, source) => assert.deepEqual(server.splitLocalTranslatorUnit(parts.join(" ||| "), source, "zh-CN"), parts);
+  check(["有人同意", "有人不同意。"], ["賛成する人も", "反対する人も。"]);
+  check(["我同意", "我不同意", "明天再谈。"], ["賛成", "反対", "また明日。"]);
+  check(["上次的第一名是小田。", "这次是小林。"], ["前回の一位は小田さん", "今度は小林さん。"]);
+  check(["第一批总共有120人参加。", "20人参加。"], ["前のグループは120人", "次は20人。"]);
+  check(["我已经清清楚楚地说过我同意。", "我不同意。"], ["はっきり賛成と言った", "私は反対。"]);
+  check(["我知道。", "我知道。"], ["分かる", "分かる。"]);
+});
+
+test("speaker changes separate replies but do not tear a contiguous word in two", () => {
+  function units(text, reply, speaker, next, gap = 100) {
+    return server.groupLocalTranslatorUnits([
+      {...cue(1,"00:00:01,000","00:00:02,000",text),speaker},
+      {...cue(2,server.formatSrtTime(2000+gap),"00:00:04,000",reply),speaker:next}
+    ]);
+  }
+  assert.deepEqual(units("私は行く","私は行かない。",0,"1"), [[0],[1]]);
+  assert.deepEqual(units("私は行く","私は行かない。",1,2,0), [[0],[1]]);
+  assert.deepEqual(units("私は行く","私は行かない。",null,2), [[0,1]]);
+  assert.deepEqual(units("私お待ち","しておりました。",5,12,68), [[0,1]]);
+  assert.deepEqual(units("私お待ち","しておりました。",5,12,400), [[0],[1]]);
+  assert.deepEqual(units("私お待ち","わかりました。",5,12,68), [[0],[1]]);
+  assert.deepEqual(units("しかし若","いから",5,6,0), [[0,1]]);
+  assert.deepEqual(units("しかし若","いから",5,6,700), [[0],[1]]);
+  assert.deepEqual(units("しかし若","いから",5,5,700), [[0,1]]);
+});
+
+test("proportional fallback reserves real text for every cue when the model strands punctuation", () => {
+  const split = (text,source) => server.splitLocalTranslatorUnit(text,source,"zh-CN");
+  assert.deepEqual(split("请进吧 |||。",["いらっしゃいま","すって。"]),["请进","吧。"]);
+  for (const text of ["走吧 ||| 。", "请进吧 ||| 。 ||| ！", "𠮷野家 ||| ！ ||| ！"]) {
+    const source = text.split("|||").map((v,i)=>i===0?"ずっと待っていました":"よ");
+    const parts = split(text,source);
+    assert.equal(parts.join(""),text.replace(/\s*\|\|\|\s*/g,""));
+    assert.ok(parts.every(x=>/[\p{L}\p{N}]/u.test(x)),parts);
+  }
+});
+
+test("a merged answer too short for its cues is retried without accepting quotes as speech", async t => {
+  for (const [text, source] of [["「好」", ["はい", "はい。"]], ["嗯", ["あ", "の", "ね。"]], ["“OK”", ["All", "right."]]]) {
+    assert.deepEqual(server.splitLocalTranslatorUnit(text, source, "zh-CN"), []);
+  }
+  const calls = [];
+  const translations = { 13: "每天挨骂，", 14: "受不了了。", 15: "不是我。" };
+  t.mock.method(global, "fetch", async (url, init) => {
+    const prompt = JSON.parse(init.body).messages[0].content;
+    const object = JSON.parse(prompt.split("# 数据输入\n").at(-1));
+    calls.push(Object.keys(object));
+    const content = JSON.stringify(Object.fromEntries(Object.keys(object).map(key => [
+      key, object[key].includes("|||") ? "「好」" : translations[key]
+    ])));
+    return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+  });
+  const config = localConfig("http://example.invalid/v1");
+  const rows = await server.translateWithProvider(SAMPLE_CUES.slice(0, 3), "zh-CN", config);
+  assert.deepEqual(rows.map(row => row.translatedText), Object.values(translations));
+  assert.deepEqual(calls, [["13", "15"], ["13", "14"]]);
+
+  // Even when no other cues were recovered the retry should send one batch.
+  calls.length = 0;
+  const pair = await server.translateWithProvider(SAMPLE_CUES.slice(0, 2), "zh-CN", config);
+  assert.deepEqual(pair.map(row => row.translatedText), Object.values(translations).slice(0, 2));
+  assert.deepEqual(calls, [["13"], ["13", "14"]]);
+});
+
+test("a punctuation-only answer on a separate retry cannot replace spoken text", async t => {
+  const calls = [];
+  t.mock.method(global, "fetch", async (url, init) => {
+    const prompt = JSON.parse(init.body).messages[0].content;
+    const object = JSON.parse(prompt.split("# 数据输入\n").at(-1));
+    calls.push(Object.keys(object));
+    const content = JSON.stringify(object[13]?.includes("|||") ? { 13: "嗯" } : { 13: "每天挨骂，", 14: "。" });
+    return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+  });
+  const pair = await server.translateWithProvider(SAMPLE_CUES.slice(0, 2), "zh-CN", localConfig("http://example.invalid/v1"));
+  assert.deepEqual(calls, [["13"], ["13", "14"], ["14"]]);
+  assert.deepEqual(pair.map(row => row.translatedText), ["每天挨骂，", SAMPLE_CUES[1].sourceText]);
+});

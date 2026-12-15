@@ -1,0 +1,4 @@
+faster-whisper
+huggingface-hub
+# faster-whisper 1.2.1 passes av.open(metadata_errors=...), removed in PyAV 19.
+av<19

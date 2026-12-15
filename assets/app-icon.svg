@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>AI字幕工坊 · 声音与字幕</title>
+  <defs>
+    <linearGradient id="graphite" x1=".24" y1="0" x2=".61" y2="1">
+      <stop stop-color="#363a43"/>
+      <stop offset=".54" stop-color="#21242c"/>
+      <stop offset="1" stop-color="#111318"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".36" cy="-.14" r=".94">
+      <stop stop-color="#ffffff" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#abb7cc" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#e0e4eb" stop-opacity=".21"/>
+      <stop offset=".34" stop-color="#c8d0df" stop-opacity=".055"/>
+      <stop offset=".8" stop-color="#969da9" stop-opacity=".05"/>
+      <stop offset="1" stop-color="#8d96a7" stop-opacity=".13"/>
+    </linearGradient>
+    <linearGradient id="amber" gradientUnits="userSpaceOnUse" x1="0" y1="152" x2="0" y2="668">
+      <stop stop-color="#ffcf47"/>
+      <stop offset=".48" stop-color="#ffb725"/>
+      <stop offset="1" stop-color="#ef9412"/>
+    </linearGradient>
+    <linearGradient id="ivory" x2="0" y2="1">
+      <stop stop-color="#fffefa"/>
+      <stop offset="1" stop-color="#eeeef1"/>
+    </linearGradient>
+    <path d="M333 0H691C787 0 835 0 887 24C937 47 977 87 1000 137C1024 189 1024 237 1024 333V691C1024 787 1024 835 1000 887C977 937 937 977 887 1000C835 1024 787 1024 691 1024H333C237 1024 189 1024 137 1000C87 977 47 937 24 887C0 835 0 787 0 691V333C0 237 0 189 24 137C47 87 87 47 137 24C189 0 237 0 333 0Z" id="tile"/>
+    <!-- The tall centre peak and the staggered caption breaks are shared across sizes. -->
+    <g id="standard">
+      <g fill="url(#amber)">
+        <rect x="100" y="390" width="68" height="132" rx="34"/>
+        <rect x="194.5" y="321" width="68" height="246" rx="34"/>
+        <rect x="289" y="226" width="68" height="396" rx="34"/>
+        <rect x="383.5" y="321" width="68" height="222" rx="34"/>
+        <rect x="478" y="156" width="68" height="494" rx="34"/>
+        <rect x="572.5" y="385" width="68" height="142" rx="34"/>
+        <rect x="667" y="226" width="68" height="396" rx="34"/>
+        <rect x="761.5" y="321" width="68" height="246" rx="34"/>
+        <rect x="856" y="390" width="68" height="132" rx="34"/>
+      </g>
+      <g fill="url(#ivory)">
+        <rect x="128" y="712" width="444" height="56" rx="28"/>
+        <rect x="602" y="712" width="294" height="56" rx="28"/>
+        <rect x="240" y="810" width="544" height="56" rx="28"/>
+      </g>
+    </g>
+    <!-- 24 px: 7 columns on a 3 px pitch. -->
+    <g id="small">
+      <path d="M128 435v86 M256 341v235 M384 256v366 M512 171v448 M640 362v173 M768 277v324 M896 435v86"
+        stroke="url(#amber)" stroke-width="85" stroke-linecap="round"/>
+      <path d="M171 747h362 M661 747h192 M298 875h428"
+        stroke="#fffdf7" stroke-width="78" stroke-linecap="round"/>
+    </g>
+    <!-- 16 px: 5 columns and wider gaps keep the wave and captions separate. -->
+    <g id="compact">
+      <path d="M160 388v100 M336 254v282 M512 172v380 M688 286v234 M864 388v100"
+        stroke="url(#amber)" stroke-width="116" stroke-linecap="round"/>
+      <path d="M176 730h352 M688 730h160 M310 886h404"
+        stroke="#fffdf7" stroke-width="99" stroke-linecap="round"/>
+    </g>
+    <filter id="relief" x="-.1" y="-.1" width="1.2" height="1.25" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="13"/>
+      <feOffset dy="10" result="shadow"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".32"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <use xlink:href="#tile" fill="url(#graphite)"/>
+  <use xlink:href="#tile" fill="url(#light)"/>
+  <use xlink:href="#tile" transform="translate(5 5) scale(.990234375)" fill="none" stroke="url(#rim)" stroke-width="8"/>
+  <use xlink:href="#standard" filter="url(#relief)"/>
+</svg>

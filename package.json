@@ -1,0 +1,129 @@
+{
+  "name": "ai-subtitle-studio",
+  "version": "0.1.0",
+  "description": "AI subtitle desktop studio",
+  "main": "electron/main.js",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "dev": "node server.js",
+    "dev:asr": "node -e \"Object.assign(process.env, { ASR_ENGINE: 'faster-whisper', WHISPER_MODEL: 'tiny', ASR_DEVICE: 'cpu', ASR_COMPUTE_TYPE: 'int8', HF_HUB_DISABLE_SYMLINKS_WARNING: '1' }); require('./server.js')\"",
+    "setup:asr": "uv venv && uv pip install -r requirements-asr.txt",
+    "check": "node --check server.js && node --check local-llm.js && node --check crisp-asr.js && node --check app.js && node --check electron/main.js && node --check electron/settings-store.js && node --check electron/privacy.js && node --check scripts/prepare-runtime.js && node --check tools/prepare-licenses.cjs && node --check tools/audit-bundle.cjs && node --check scripts/afterpack-icon.js",
+    "test:unit": "node --test tests/*.test.js",
+    "test:smoke": "node tests/smoke_word_split_repair.js && node tests/smoke_split_counterexamples.js",
+    "prepare:runtime": "node scripts/prepare-runtime.js",
+    "build:icons": "electron scripts/build-icons.js",
+    "electron": "electron .",
+    "dist:win": "npm run prepare:runtime && electron-builder --win portable --publish never && node scripts/embed-win-icon.js",
+    "dist:win-dir": "npm run prepare:runtime && electron-builder --win dir --publish never && node scripts/embed-win-icon.js",
+    "dist:win-installer": "npm run prepare:runtime && electron-builder --win nsis --publish never && node scripts/embed-win-icon.js",
+    "dist:win-installer-slim": "npm run prepare:runtime && electron-builder --win nsis --config electron-builder.slim.json --publish never && node scripts/embed-win-icon.js",
+    "dist:mac": "npm run prepare:runtime -- --arm64 && electron-builder --mac dmg --arm64 --publish never && node scripts/after-dist-mac.js"
+  },
+  "build": {
+    "appId": "com.subtitle.studio",
+    "productName": "AI字幕工坊",
+    "asar": false,
+    "beforePack": "scripts/before-pack.js",
+    "afterPack": "scripts/afterpack-icon.js",
+    "publish": null,
+    "fileAssociations": [
+      {
+        "ext": [
+          "srt",
+          "ass",
+          "ssa"
+        ],
+        "name": "Subtitle file",
+        "role": "Editor"
+      }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**",
+      "server.js",
+      "local-llm.js",
+      "crisp-asr.js",
+      "index.html",
+      "app.js",
+      "styles.css",
+      "assets/app-icon*.png",
+      "assets/app-icon.ico",
+      "assets/app-icon.svg",
+      "LICENSE",
+      "NOTICE.md",
+      "licenses/*.txt",
+      "requirements-asr.txt",
+      "scripts/diarize_funasr.py",
+      "scripts/diarize_pyannote.py",
+      "scripts/download_online_video.py",
+      "scripts/download_pyannote_model.py",
+      "scripts/download_whisper_model.py",
+      "scripts/mlx_whisper_backend.py",
+      "scripts/transcribe.py",
+      "scripts/transcribe_funasr.py",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "dist/AI字幕工坊/.uv-python",
+        "to": "app/.uv-python"
+      },
+      {
+        "from": "build/desktop-data",
+        "to": "app/data",
+        "filter": [
+          "**/.keep"
+        ]
+      },
+      {
+        "from": "dist/AI字幕工坊/licenses",
+        "to": "licenses",
+        "filter": [
+          "npm-runtime.txt",
+          "Electron.txt",
+          "LICENSES.chromium.html"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "assets/app-icon.ico",
+      "signAndEditExecutable": false
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "build/icon.icns",
+      "category": "public.app-category.video",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "nsis": {
+      "installerIcon": "assets/app-icon.ico",
+      "uninstallerIcon": "assets/app-icon.ico",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "include": "scripts/nsis-dir-append.nsh"
+    }
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "^26.8.1"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

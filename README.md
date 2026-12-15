@@ -13,7 +13,9 @@
   <a href="SECURITY.md">安全反馈</a>
 </p>
 
-**发布状态**　项目正在准备首次公开发布。目前仓库提供项目介绍与反馈渠道，暂未发布应用源码和安装包。
+**开发版 0.1.0**　[源码许可](LICENSE) · [构建说明](#构建桌面应用) · [数据与隐私](PRIVACY.md) · [第三方声明](NOTICE.md)
+
+本仓库提供可自行构建的源码。当前版本用于测试，尚未发布正式安装包。
 
 ## 字幕工作流
 
@@ -26,9 +28,118 @@ AI 字幕工坊把听写、校对、翻译和导出放在同一处。制作双�
 | 翻译 | 选择本地模型或云端服务，对照原文编辑译文 |
 | 导出 | 保存原文、译文或双语字幕，支持 SRT、ASS、VTT，也可将字幕压入视频 |
 
-## 数据与隐私
+## 软件许可
 
-需要在本机处理敏感素材时，请选择本地识别与本地翻译，并关闭云端校正。首次准备模型和运行环境可能需要联网。启用云端翻译或校正后，程序会将待处理的文本发送给所选服务商。
+AI 字幕工坊整体采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅第 3 版，SPDX `GPL-3.0-only`）。你可以使用、研究、修改和分发本软件，也可以用于商业用途。对外分发时须遵守许可证，保留相关声明，按要求提供完整对应源码，并显著标明修改及日期。软件在法律允许的范围内不提供担保。
+
+本项目选择的许可不改变第三方组件已有的授权。使用者自己的视频、音频和字幕不会仅因经过本软件处理就适用 GPL。模型、推理工具和云端服务的适用条款请单独核对。详情见 [NOTICE.md](NOTICE.md)。在应用内打开“设置 → 运行环境 → 软件许可与第三方声明”也可以离线查阅。
+
+## 开发运行
+
+需要 Node.js 22.12 或更高版本、npm 和 FFmpeg。开发语音识别功能时建议准备 Python 3.12 与 uv。首次下载 Electron、模型和识别依赖需要联网。仅校对已有字幕时可以直接打开 SRT、ASS 或 SSA 文件。
+
+```sh
+npm ci
+npm run check
+npm run electron
+```
+
+运行 `npm run dev` 可单独启动本地服务，默认监听 `127.0.0.1:5177`。不要转发包含访问令牌的页面地址。翻译设置和本地模型切换详见[模型配置](docs/model-config.md)。
+
+### 回归测试
+
+```sh
+npm run test:unit
+npm run test:smoke
+node tools/audit-subtitle-quality.cjs
+uv venv --python 3.12
+uv pip install -r requirements-asr.lock.txt
+.venv/bin/python -B -m unittest discover -s tests -p 'test_*.py'
+```
+
+上述命令适用于新检出的 macOS 工作区。已有虚拟环境可以沿用。Windows PowerShell 中将最后一行的解释器改为 `.venv\Scripts\python.exe`。少数测试依赖 Windows 或 Apple Silicon 的系统能力，复核结果时需记录跳过项。
+
+## 构建桌面应用
+
+请在对应的目标系统和架构上构建。各打包命令都会执行 `prepare:runtime`，校验 Electron 版本、生成第三方声明，并按 SHA-256 验证独立 Python 3.12.16 压缩包。构建不会从开发机现有 Python 目录复制解释器。离线复用压缩包时可用 `SUBTITLE_PYTHON_ARCHIVE` 指定与 [构建脚本](scripts/prepare-runtime.js) 对应的原始文件，仍会执行摘要检查。
+
+| 目标 | 命令 | 产物 |
+| --- | --- | --- |
+| macOS Apple Silicon | `npm run dist:mac` | `release/` 中的 DMG |
+| Windows x64 便携版 | `npm run dist:win` | `release/` 中的便携 EXE |
+| Windows x64 安装版 | `npm run dist:win-installer` | `release/` 中的 NSIS 安装包 |
+| Windows x64 精简安装版 | `npm run dist:win-installer-slim` | `release-slim/` 中的 NSIS 安装包 |
+| Windows x64 本机调试 | `npm run dist:win-dir` | `release/win-unpacked/`，可能恢复已有用户数据 |
+
+### Windows 安装版
+
+在 Windows x64 上使用 PowerShell 运行下列命令。构建会生成可选择安装目录的 NSIS 安装包。当前测试版未配置 Windows 代码签名。
+
+```powershell
+npm ci
+npm run check
+npm run dist:win-installer
+Get-FileHash .\release\*.exe -Algorithm SHA256
+```
+
+也可以手动运行 [Windows x64 installer](.github/workflows/windows.yml)。该流程会在干净的 Windows 环境中安装程序，比对许可文件，运行随包 Python，并检查应用本地服务能否启动。通过后仅保留 3 天测试产物，不自动创建 GitHub Release。
+
+安装目录下的 `resources/app` 包含项目许可证、来源声明及 `licenses` 子目录。Electron、Chromium 及 npm 运行时声明位于 `resources/licenses`。Python 自带的声明位于 `resources/app/.uv-python/python/LICENSE.txt`。
+
+### macOS 构建
+
+macOS 当前使用临时签名，未配置 Developer ID 签名和公证。构建 DMG 需要本机能够创建和挂载磁盘镜像。设置 `KEEP_MAC_UNPACKED=1` 可保留应用目录，供复查签名和实际文件使用。
+
+```sh
+KEEP_MAC_UNPACKED=1 npm run dist:mac
+node tools/audit-bundle.cjs "release/mac-arm64/AI字幕工坊.app"
+codesign --verify --deep --strict "release/mac-arm64/AI字幕工坊.app"
+```
+
+### 分发检查
+
+打包程序在生成安装包前检查用户文件、构建路径、符号链接和随包声明。Windows 目录调试版会恢复本机数据，不能作为分发目录。如 Windows 原生依赖加载失败，请检查 [Microsoft Visual C++ v14 运行库](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)。较大的识别引擎、模型和推理依赖在使用时按需获取。
+
+本地打包命令不会自动上传安装包，应用也不会自动查询更新。交付前按[发布检查清单](docs/github-publish-checklist.md)核实源码、安装包和校验值。
+
+## 数据目录
+
+- macOS 打包版默认使用 `~/Library/Application Support/AI字幕工坊/`，任务和运行数据位于其中的 `data/`。
+- Windows 打包版优先使用程序旁的 `data/`。目录不可写时使用 `%APPDATA%\AI字幕工坊\`，任务数据位于其 `data\` 子目录。
+- 直接运行 Node 服务时默认使用项目里的 `data/`。Electron 开发模式的设置存放在当前用户的应用数据目录。开发环境可能与安装版共用设置，请在隔离账户中验证迁移。
+
+[隐私说明](PRIVACY.md)列出各功能发送的数据、密钥保存方式和反馈前需要检查的内容。可能泄露隐私的问题请通过[私密渠道](SECURITY.md)报告。
+
+## 安全机制
+
+桌面版启动时后端会生成一次性访问令牌（`SUBTITLE_API_TOKEN`），窗口通过 `?token=` 注入，非豁免 API 请求需携带该令牌，防止本机其他进程或网页随意调用后端接口。
+
+### 密钥与网络请求
+
+- 翻译密钥和 Hugging Face 令牌默认仅本次会话使用。启动、自动保存和切换模型不会为此访问系统安全存储。桌面版点击“记住密钥”并确认后，才会调用 Electron safeStorage。普通 Node 服务没有系统安全存储能力。
+- 检测到旧版明文设置时可在对应密钥旁点击“迁移旧密钥”。取消或拒绝授权会保留原凭据。下次启动后，如需使用已保存的凭据，请点击“解锁密钥”。跨设备复制目录不保证能恢复凭据。
+- pyannote 首次下载需要先接受 [说话人分离](https://huggingface.co/pyannote/speaker-diarization-3.1) 和 [分割模型](https://huggingface.co/pyannote/segmentation-3.0) 的访问条款。只使用独立的只读令牌，令牌仅发往 Hugging Face 官方站点。模型就绪后推理使用离线缓存。
+- 云端校正和翻译会将相关字幕文本发送给所选供应商。使用本地模型时，首次下载模型和安装依赖仍可能需要联网。
+- 日志会过滤常见凭据及部分路径。分享问题前仍请检查截图与日志，勿转发使用过的数据目录、Cookies、完整日志或原始字幕。
+
+## 环境变量
+
+- `FFMPEG_DOWNLOAD_URL` 可指定 Windows FFmpeg 的 HTTPS 镜像。默认使用 GyanD 9.1 essentials。自选版本需同时配置从可信来源核实的 `FFMPEG_DOWNLOAD_SHA256`，镜像提供相同文件时可沿用默认摘要。
+- `HF_ENDPOINT` 可指定公开模型的 HTTPS 下载端点。Whisper 默认先访问官方站点，无法连接时可匿名回退到镜像。pyannote 受限模型忽略这个选项。
+- `PORT` 为本地服务端口，默认 5177。
+
+## 隐私与仓库安全
+
+请不要提交以下内容：
+
+- `data/`：上传视频、提取音频、识别字幕、翻译结果、导出文件、任务记录。
+- `release/`、`dist/`：打包产物和本地运行时。
+- `.venv/`、`.uv-python/`、`.uv-cache/`、`node_modules/`、Electron/Node/Python 缓存。
+- API Key、Cookies、`.env`、本地模型配置、运行日志。
+
+发布前建议阅读：
+
+- [GitHub 发布检查清单](docs/github-publish-checklist.md)
 
 ## 参与反馈
 

@@ -1,0 +1,1190 @@
+// app.js applies the saved settings at the top level, before the lines that
+// bind the buttons, so an exception there leaves the whole page dead. With the
+// local provider saved, applyModelSettings touched state declared further down
+// the file (not initialized yet): "选择本地视频" had no click listener at all and
+// the provider could not even be changed back. Only the launch after choosing
+// the provider showed it: choosing it in a running page worked.
+//
+// These tests run the real script in a stub page for every kind of saved
+// settings, so anything that throws during startup fails here.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const APP_SOURCE = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
+
+// An element that accepts anything: unknown properties are further stubs and
+// calling one returns a stub. Listeners and assigned values are remembered.
+function makeStub(page, name) {
+  const state = { value: "", textContent: "", innerHTML: "", checked: false, disabled: false, hidden: false, dataset: {}, listeners: {}, classes: new Set() };
+  const classList = {
+    add: (...names) => names.forEach((item) => state.classes.add(item)),
+    remove: (...names) => names.forEach((item) => state.classes.delete(item)),
+    toggle: (item, force) => {
+      const on = force === undefined ? !state.classes.has(item) : Boolean(force);
+      if (on) {
+        state.classes.add(item);
+      } else {
+        state.classes.delete(item);
+      }
+      return on;
+    },
+    contains: (item) => state.classes.has(item)
+  };
+  const known = {
+    classList,
+    addEventListener: (type, listener) => {
+      (state.listeners[type] ||= []).push(listener);
+    },
+    removeEventListener: () => {},
+    querySelector: (selector) => page.element(`${name} ${selector}`),
+    querySelectorAll: () => [],
+    closest: (selector) => page.element(`${name} < ${selector}`),
+    options: [],
+    children: [],
+    childNodes: [],
+    files: []
+  };
+  const stub = new Proxy(function stubTarget() {}, {
+    get(_target, prop) {
+      if (prop === Symbol.toPrimitive) {
+        return () => "";
+      }
+      if (prop === Symbol.iterator) {
+        return function* empty() {};
+      }
+      if (prop === "then") {
+        return undefined;
+      }
+      if (prop in known) {
+        return known[prop];
+      }
+      if (prop in state) {
+        return state[prop];
+      }
+      if (typeof prop === "symbol") {
+        return undefined;
+      }
+      const child = makeStub(page, `${name}.${prop}`);
+      known[prop] = child;
+      return child;
+    },
+    set(_target, prop, value) {
+      state[prop] = value;
+      return true;
+    },
+    has() {
+      return true;
+    },
+    apply() {
+      return makeStub(page, `${name}()`);
+    },
+    construct() {
+      return makeStub(page, `new ${name}`);
+    }
+  });
+  page.states.set(stub, state);
+  return stub;
+}
+
+function startPage({ savedSettings = null, savedAsrSettings = null, bridge = undefined, responses = {} } = {}) {
+  const page = {
+    windowEvents: {},
+    elements: new Map(),
+    states: new WeakMap(),
+    element(selector) {
+      if (!page.elements.has(selector)) {
+        page.elements.set(selector, makeStub(page, selector));
+      }
+      return page.elements.get(selector);
+    },
+    listeners(selector) {
+      return page.states.get(page.element(selector)).listeners;
+    }
+  };
+  const storage = new Map();
+  if (savedSettings) {
+    storage.set("aiSubtitleModelSettings", JSON.stringify(savedSettings));
+  }
+  if (savedAsrSettings) {
+    storage.set("aiSubtitleAsrSettings", JSON.stringify(savedAsrSettings));
+  }
+  const noop = () => 0;
+  const quietConsole = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
+  class Observer {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  const sandbox = {
+    console: quietConsole,
+    document: {
+      querySelector: (selector) => page.element(selector),
+      querySelectorAll: () => [],
+      getElementById: (id) => page.element(`#${id}`),
+      createElement: (tag) => makeStub(page, `<${tag}>`),
+      addEventListener: noop,
+      removeEventListener: noop,
+      body: makeStub(page, "body"),
+      documentElement: makeStub(page, "html"),
+      activeElement: null
+    },
+    localStorage: {
+      getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, value) => storage.set(key, String(value)),
+      removeItem: (key) => storage.delete(key)
+    },
+    // Requests without a canned response never answer.
+    fetch: (url) => {
+      const route = String(url).split("?")[0];
+      return route in responses
+        ? Promise.resolve({ ok: true, status: 200, json: async () => responses[route] })
+        : new Promise(() => {});
+    },
+    setTimeout: noop,
+    clearTimeout: noop,
+    setInterval: noop,
+    clearInterval: noop,
+    requestAnimationFrame: noop,
+    cancelAnimationFrame: noop,
+    addEventListener: (name,fn) => (page.windowEvents[name] ||= []).push(fn),
+    removeEventListener: noop,
+    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+    getComputedStyle: () => makeStub(page, "computedStyle"),
+    navigator: { platform: "MacIntel", userAgent: "node-test", language: "zh-CN" },
+    location: { search: "?token=test", href: "http://127.0.0.1:5177/?token=test", origin: "http://127.0.0.1:5177", pathname: "/", hash: "" },
+    history: { replaceState: noop, pushState: noop },
+    performance: { now: () => 0 },
+    ResizeObserver: Observer,
+    IntersectionObserver: Observer,
+    MutationObserver: Observer,
+    URL,
+    URLSearchParams,
+    Headers,
+    AbortController,
+    AbortSignal,
+    TextDecoder,
+    TextEncoder,
+    btoa,
+    atob,
+    Intl,
+    subtitleBridge: bridge
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(APP_SOURCE, sandbox, { filename: "app.js" });
+  return { page, sandbox };
+}
+
+const OLD_OLLAMA_LOCAL = {
+  provider: "local",
+  apiKey: "",
+  noApiKey: true,
+  baseUrl: "http://127.0.0.1:11434/v1",
+  model: "qwen2.5:7b",
+  targetLanguage: "zh-CN",
+  batchSize: 10,
+  correctionMode: "standard",
+  glossary: "",
+  skipMusicTranslation: false
+};
+
+const SAVED_SETTINGS = {
+  "no saved settings": null,
+  "the old Ollama-style local settings": OLD_OLLAMA_LOCAL,
+  "a catalog local model": { ...OLD_OLLAMA_LOCAL, baseUrl: "", model: "hy-mt2-7b" },
+  "a cloud provider": { provider: "gemini", apiKey: "k", baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3-flash-preview", targetLanguage: "zh-CN", batchSize: 10 },
+  "an endpoint without a key": { provider: "openai-compatible", noApiKey: true, baseUrl: "http://127.0.0.1:8000/v1", model: "m" }
+};
+
+for (const [label, savedSettings] of Object.entries(SAVED_SETTINGS)) {
+  test(`the page starts and its buttons are bound with ${label}`, () => {
+    const { page } = startPage({ savedSettings });
+    for (const button of ["#chooseButton", "#llmProvider"]) {
+      assert.ok(page.listeners(button).click?.length || page.listeners(button).change?.length, `${button} has no listener`);
+    }
+    assert.equal(page.listeners("#chooseButton").click.length, 1);
+  });
+}
+
+test("with the local provider saved, 选择本地视频 opens the desktop picker", async () => {
+  let picks = 0;
+  const bridge = new Proxy({}, {
+    get(_target, prop) {
+      if (prop === "chooseVideo") {
+        return async () => {
+          picks += 1;
+          return null;
+        };
+      }
+      // Other bridge calls are not part of this check.
+      return undefined;
+    }
+  });
+  const { page } = startPage({ savedSettings: OLD_OLLAMA_LOCAL, bridge });
+  await page.listeners("#chooseButton").click[0]();
+  assert.equal(picks, 1);
+});
+
+test("the local provider's fields show after a launch with it saved", () => {
+  const { page } = startPage({ savedSettings: OLD_OLLAMA_LOCAL });
+  assert.equal(page.element("#llmProvider").value, "local");
+});
+
+function localStatus({ downloaded = true, runtimeInstalled = true } = {}) {
+  return {
+    ok: true,
+    runtime: { supported: true, installed: runtimeInstalled, build: "b12020", downloadBytes: 16509249 },
+    models: [
+      { id: "hy-mt2-7b", label: "Hy-MT2 7B（标准）", description: "d", memoryHint: "m", bytes: 4624648896, memoryGb: 8, protocol: "hy-mt", recommended: false, downloaded, partialBytes: 0 },
+      { id: "hy-mt2-30b-a3b", label: "Hy-MT2 30B-A3B（高质量）", description: "d", memoryHint: "m", bytes: 18236702880, memoryGb: 24, protocol: "hy-mt", recommended: true, downloaded, partialBytes: 0 }
+    ],
+    server: { running: false, modelId: "" },
+    totalMemoryGb: 36
+  };
+}
+
+async function settle() {
+  for (let round = 0; round < 5; round += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+test("after a launch the model list fills in and an old local model moves to the suggested one", async () => {
+  const { page, sandbox } = startPage({
+    savedSettings: OLD_OLLAMA_LOCAL,
+    responses: { "/api/local-llm/status": localStatus(), "/api/model-settings": { ok: true, settings: OLD_OLLAMA_LOCAL } }
+  });
+  await settle();
+  assert.match(page.element("#localLlmModel").innerHTML, /Hy-MT2 30B-A3B（高质量）.*已下载/);
+  const settings = vm.runInContext("getModelSettings()", sandbox);
+  assert.equal(settings.provider, "local");
+  assert.equal(settings.model, "hy-mt2-30b-a3b");
+  assert.equal(settings.baseUrl, "", "the old Ollama address is gone");
+  assert.equal(vm.runInContext("getModelConfigProblem()", sandbox), "");
+});
+
+test("a saved catalog model stays selected after a launch", async () => {
+  const saved = { ...OLD_OLLAMA_LOCAL, baseUrl: "", model: "hy-mt2-7b" };
+  const { sandbox } = startPage({
+    savedSettings: saved,
+    responses: { "/api/local-llm/status": localStatus(), "/api/model-settings": { ok: true, settings: saved } }
+  });
+  await settle();
+  assert.equal(vm.runInContext("getModelSettings().model", sandbox), "hy-mt2-7b");
+});
+
+test("a launch with the local provider and no model on disk asks for the download", async () => {
+  const { page, sandbox } = startPage({
+    savedSettings: OLD_OLLAMA_LOCAL,
+    responses: { "/api/local-llm/status": localStatus({ downloaded: false, runtimeInstalled: false }) }
+  });
+  await settle();
+  assert.match(vm.runInContext("getModelConfigProblem()", sandbox), /还没有下载，请点下方的「下载模型」/);
+  assert.equal(page.element("#downloadLocalLlmButton").disabled, false);
+  assert.equal(page.element("#downloadLocalLlmButton").textContent, "下载模型");
+});
+
+// The local model only translates, so its correction setting means nothing:
+// the select is greyed out (and keeps its value for the cloud providers).
+test("the correction setting is greyed out with the local provider, usable otherwise", () => {
+  const local = startPage({ savedSettings: OLD_OLLAMA_LOCAL });
+  assert.equal(local.page.element("#asrCorrectionMode").disabled, true);
+  const cloud = startPage({ savedSettings: SAVED_SETTINGS["a cloud provider"] });
+  assert.equal(cloud.page.element("#asrCorrectionMode").disabled, false);
+});
+
+function cohereStatus({ downloaded = true, runtimeInstalled = true } = {}) {
+  return {
+    ok: true,
+    runtime: {
+      supported: true,
+      installed: runtimeInstalled,
+      allVariantsInstalled: runtimeInstalled,
+      version: "v0.8.57",
+      preferredBackend: "metal",
+      downloadBytes: 19327460,
+      missingDownloadBytes: runtimeInstalled ? 0 : 19327460
+    },
+    models: [
+      { id: "cohere-2-q5_k", label: "Cohere Transcribe 2.0 Q5_K（推荐，高准）", description: "d", memoryHint: "m", bytes: 1517371360, memoryGb: 4, recommended: true, downloaded, partialBytes: 0 },
+      { id: "cohere-2-q4_k", label: "Cohere Transcribe 2.0 Q4_K（均衡 / 核显）", description: "d", memoryHint: "m", bytes: 1251917792, memoryGb: 3, recommended: false, downloaded, partialBytes: 0 }
+    ],
+    supportedLanguages: ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"],
+    defaultModelId: "cohere-2-q5_k"
+  };
+}
+
+test("the page starts cleanly with Cohere ASR saved, binds buttons, and keeps the saved Cohere model", async () => {
+  const savedAsr = { chineseEngine: "cohere", cohereModel: "cohere-2-q4_k", language: "auto" };
+  const { page, sandbox } = startPage({
+    savedSettings: OLD_OLLAMA_LOCAL,
+    savedAsrSettings: savedAsr,
+    responses: {
+      "/api/crisp-asr/status": cohereStatus(),
+      "/api/local-llm/status": localStatus(),
+      "/api/app-settings": { ok: true, settings: { asr: savedAsr } }
+    }
+  });
+  for (const button of ["#chooseButton", "#asrChineseEngine", "#cohereAsrModel", "#downloadCohereAsrButton"]) {
+    assert.ok(page.listeners(button).click?.length || page.listeners(button).change?.length, `${button} has no listener`);
+  }
+  await settle();
+  assert.equal(page.element("#asrChineseEngine").value, "cohere");
+  assert.match(page.element("#cohereAsrModel").innerHTML, /Cohere Transcribe 2\.0 Q5_K.*已下载/);
+  assert.equal(vm.runInContext("getAsrSettings().cohereModel", sandbox), "cohere-2-q4_k");
+  assert.equal(page.element("#downloadCohereAsrButton").disabled, true);
+});
+
+test("a launch with Cohere ASR and no downloaded model enables download and does not nag for Whisper", async () => {
+  const savedAsr = { chineseEngine: "cohere", cohereModel: "cohere-2-q5_k", language: "ja" };
+  const { page } = startPage({
+    savedAsrSettings: savedAsr,
+    responses: {
+      "/api/crisp-asr/status": cohereStatus({ downloaded: false, runtimeInstalled: false })
+    }
+  });
+  await settle();
+  assert.equal(page.element("#downloadCohereAsrButton").disabled, false);
+  assert.equal(page.element("#downloadCohereAsrButton").textContent, "下载模型");
+  assert.match(page.element("#cohereAsrStatus").textContent, /未下载/);
+});
+
+// Run the editor against the real application state. Delay individual replies
+// explicitly so races are reproducible without a wall clock or a live service.
+function editorPage() {
+  const { sandbox } = startPage();
+  sandbox.document.createDocumentFragment = () => sandbox.document.createElement("fragment");
+  sandbox.document.createTextNode = text => text;
+  const run = expression => vm.runInContext(expression, sandbox);
+  const pending = [];
+  sandbox.fetch = (url, init) => new Promise(resolve => {
+    pending.push({ url, body: init?.body && JSON.parse(init.body), reply(data, ok = true) {
+      resolve({ ok, json: async () => data });
+    } });
+  });
+  run(`batchMode = true; activeWorkflowStep = "transcribe";
+    batchItems = ["A","B"].map(jobId => ({jobId,name:jobId,transcriptFile:jobId+".srt"}));`);
+  return { run, pending };
+}
+
+function transcript(text) {
+  return { segments: [{id:1, start:"00:00:01,000", end:"00:00:02,000", sourceText:text}], count:1 };
+}
+
+test("batch selection ignores stale replies even when revisiting the same file", async () => {
+  const { run, pending } = editorPage();
+  const first = run("showBatchItem(0)");
+  await settle();
+  const second = run("showBatchItem(1)");
+  await settle();
+  const third = run("showBatchItem(0)");
+  await settle();
+  pending[2].reply(transcript("new A"));
+  await third;
+  run("setSubtitleEditsDirty(true)");
+  pending[0].reply(transcript("old A"));
+  pending[1].reply(transcript("B"));
+  await Promise.all([first, second]);
+  assert.equal(run("currentJobId"), "A");
+  assert.equal(run("currentSubtitleSegments[0].sourceText"), "new A");
+  assert.equal(run("subtitleEditsDirty"), true);
+});
+
+test("a failed batch load cannot bind the previous rows to the new job", async () => {
+  const { run, pending } = editorPage();
+  const first = run("showBatchItem(0)");
+  await settle();
+  pending[0].reply(transcript("A"));
+  await first;
+  const second = run("showBatchItem(1)");
+  await settle();
+  const consistent = () => run('currentJobId !== "B" || currentSubtitleSegments.length === 0');
+  assert.ok(consistent());
+  pending[1].reply({error:"not ready"}, false);
+  await second;
+  assert.ok(consistent());
+  assert.match(run("taskDetail.textContent"), /not ready/);
+});
+
+test("leaving batch mode discards any pending preview", async () => {
+  const { run, pending } = editorPage();
+  const load = run("showBatchItem(0)");
+  await settle();
+  run('exitBatchMode(); currentJobId="other"; currentTranscriptFile="other.srt"; renderSubtitles([{sourceText:"new job"}], 1)');
+  pending[0].reply(transcript("old batch"));
+  await load;
+  assert.equal(run("currentSubtitleSegments[0].sourceText"), "new job");
+});
+
+test("source-only save detaches stale batch outputs without posting an empty translation", async () => {
+  const {run,pending} = editorPage();
+  run('Object.assign(batchItems[0], {translatedFile:"old.srt", bilingualFile:"old.bi.srt", exportFile:"old.mp4", segments:[{sourceText:"old",translatedText:"旧"}]})');
+  const load = run("showBatchItem(0)");
+  await settle();
+  pending[0].reply(transcript("old"));
+  await load;
+  run('currentSubtitleSegments[0].sourceText="new"; setSubtitleEditsDirty(true)');
+  const saving = run("ensureSubtitleEditsSaved()");
+  await settle();
+  assert.equal(pending[1].url,"/api/save-transcript");
+  pending[1].reply({changed:1,pendingTranslationRows:[1]});
+  await settle();
+  assert.ok(!pending.some(r=>r.url==="/api/save-subtitles"));
+  assert.equal(await saving, true);
+  assert.equal(run("itemTranslated(batchItems[0])"),false);
+  assert.equal(run("itemExported(batchItems[0])"),false);
+  assert.equal(run("batchItems[0].segments.length"),0);
+  assert.equal(run("currentSubtitleSegments[0].sourceText"),"new");
+});
+
+test("a late save must not mark text typed during the request as saved", async () => {
+  const {run,pending} = editorPage();
+  run(`batchMode=false; currentJobId="a"; currentTranscriptFile="a.srt";
+    renderSubtitles([{sourceText:"原",translatedText:"第一版"}],1);
+    setSubtitleEditsDirty(true)`);
+  const saving = run("saveSubtitleEdits()");
+  run('currentSubtitleSegments[0].translatedText="第二版"; setSubtitleEditsDirty(true)');
+  pending[0].reply({ saved:1, translatedFile:"a.translated.srt" });
+  await saving;
+  assert.equal(pending[0].body.segments[0].translatedText, "第一版");
+  assert.equal(run("subtitleEditsDirty"), true);
+  assert.equal(run("currentSubtitleSegments[0].translatedText"), "第二版");
+});
+
+test("concurrent file switches share one save and wait for the latest edit", async () => {
+  const {run,pending} = editorPage();
+  const first = run("showBatchItem(0)");
+  await settle();
+  pending[0].reply(transcript("A"));
+  await first;
+  run('currentSubtitleSegments[0].sourceText="A1"; setSubtitleEditsDirty(true)');
+  const manual = run("saveSubtitleEdits()");
+  const selectA = run("showBatchItem(0)");
+  const selectB = run("showBatchItem(1)");
+  run('currentSubtitleSegments[0].sourceText="A2"; setSubtitleEditsDirty(true)');
+  await settle();
+  assert.equal(pending.length,2);
+  assert.equal(pending[1].body.segments[0].sourceText,"A1");
+  pending[1].reply({changed:1});
+  await settle();
+  assert.equal(pending.length,3);
+  assert.equal(pending[2].body.segments[0].sourceText,"A2");
+  assert.equal(pending[2].body.jobId,"A");
+  assert.equal(run("currentJobId"),"A");
+  pending[2].reply({changed:1});
+  await settle();
+  assert.equal(pending.length,4);
+  assert.match(pending[3].url,/B.srt/);
+  pending[3].reply(transcript("B"));
+  await Promise.all([manual,selectA,selectB]);
+  assert.equal(run("currentJobId"),"B");
+  assert.equal(run("subtitleEditsDirty"),false);
+});
+
+test("a failed follow-up save cancels navigation without losing newer input", async () => {
+  const {run,pending} = editorPage();
+  run('batchSelectedIndex=0; currentJobId="A"; currentTranscriptFile="A.srt"; renderSubtitles([{sourceText:"A1"}],1); setSubtitleEditsDirty(true)');
+  const select = run("showBatchItem(1)");
+  run('currentSubtitleSegments[0].sourceText="A2"; setSubtitleEditsDirty(true)');
+  pending[0].reply({changed:1});
+  await settle();
+  assert.equal(pending[1].url, "/api/save-transcript");
+  pending[1].reply({error:"disk full"},false);
+  await select;
+  assert.equal(run("currentJobId"),"A");
+  assert.equal(run("subtitleEditsDirty"), true);
+  assert.equal(run("currentSubtitleSegments[0].sourceText"), "A2");
+});
+
+test("retranslate bypasses stored translations without repeating source correction, normal resume retains progress", async () => {
+  const { sandbox, page } = startPage();
+  const run = expression => vm.runInContext(expression, sandbox);
+  sandbox.document.createDocumentFragment = () => sandbox.document.createElement("fragment");
+  sandbox.document.createTextNode = text => text;
+  const sent = [];
+  sandbox.fetch = async (url, init) => {
+    if (url === "/api/translate") sent.push(JSON.parse(init.body));
+    return { ok: true, json: async () => ({ segments:[], count:0 }) };
+  };
+  run(`currentTranscriptFile="data/transcripts/sample.srt"; currentJobId="sample";
+    currentStage="translated"; currentSubtitleSegments=[{sourceText:"原文",translatedText:"旧"}];
+    getModelSettings=()=>({provider:"openai-compatible",noApiKey:true,autoGlossary:false,model:"new",correctionMode:"on",batchSize:10});
+    getModelConfigProblem=()=>""; showAppConfirm=async()=>true;
+    var corrections=0; correctTranscriptIfEnabled=async()=>{corrections++}`);
+  await page.listeners("#retranslateButton").click[0]();
+  assert.equal(sent[0]?.restart, true);
+  assert.equal(sent[0].file, "data/transcripts/sample.srt");
+  assert.equal(sent[0].llmConfig.model, "new");
+  assert.equal(run("corrections"), 0);
+  await run("translateSubtitles({skipCorrection:true})");
+  assert.equal(sent[1]?.restart, false);
+});
+
+test("Cohere window retry is opt-in and round-trips through recognition settings", () => {
+  for (const value of [undefined, "true", true]) {
+    const { sandbox, page } = startPage({savedAsrSettings:{chineseEngine:"cohere",cohereRetryWindows:value}});
+    const run = expression => vm.runInContext(expression, sandbox);
+    assert.equal(run("getAsrSettings().cohereRetryWindows"), value === true);
+    page.element("#cohereRetryWindows").checked = true;
+    page.listeners("#cohereRetryWindows").change[0]();
+    assert.equal(run('JSON.parse(localStorage.getItem("aiSubtitleAsrSettings")).cohereRetryWindows'), true);
+  }
+});
+
+function previewPage() {
+  const { sandbox, page } = startPage();
+  sandbox.document.createDocumentFragment = () => sandbox.document.createElement("fragment");
+  sandbox.document.createTextNode = text => text;
+  const run = expression => vm.runInContext(expression, sandbox);
+  const audio = page.element("#studioPreviewAudio");
+  const plays = [];
+  audio.paused = true;
+  audio.readyState = 1;
+  audio.play = () => { audio.paused=false; plays.push(audio.currentTime); return Promise.resolve(); };
+  audio.pause = () => { audio.paused=true; };
+  const search = value => {
+    page.element("#subtitleSearchInput").value = value;
+    page.listeners("#subtitleSearchInput").input[0]();
+  };
+  run(`currentAudioFile="data/audio/a.wav";
+    studioPreviewAudio.dataset.loadedSrc=withServerToken("/data/audio/a.wav");
+    renderSubtitles([
+      {id:1,start:"00:00:01,000",end:"00:00:02,000",speaker:0,sourceText:"one",translatedText:"甲"},
+      {id:2,start:"00:00:05,200",end:"00:00:06,400",speaker:1,sourceText:"two",translatedText:"乙"}
+    ],2)`);
+  return {run, page, audio, plays, search, play:page.listeners("#studioPreviewPlayBtn").click[0]};
+}
+
+test("filtering aligns both previews and the audio with a visible cue, including zero matches and clear", () => {
+  const {run,page,search,play,plays,audio} = previewPage();
+  play();
+  search("TWO");
+  assert.equal(run("selectedSubtitleIndex"),1);
+  assert.equal(audio.paused,true);
+  for (const prefix of ["#studioPreview","#exportPreview"]) {
+    assert.equal(page.element(prefix+"Translated").textContent,"乙");
+    assert.equal(page.element(prefix+"Source").textContent,"two");
+  }
+  play();
+  assert.deepEqual(plays,[1,5.2]);
+  assert.equal(run("studioPreviewStopSec"),6.4);
+  search("没有此句");
+  assert.equal(run("selectedSubtitleIndex"),-1);
+  assert.equal(page.element("#studioPreviewPlayBtn").disabled,true);
+  assert.equal(page.element("#studioPreviewSource").textContent,"");
+  assert.equal(page.element("#exportPreviewSource").textContent,"");
+  assert.equal(audio.paused,true);
+  play();
+  assert.deepEqual(plays,[1,5.2]);
+  page.listeners("#subtitleSearchClear").click[0]();
+  assert.equal(run("selectedSubtitleIndex"),0);
+  run('subtitleSpeakerFilter="1"; renderSubtitleTableFromCurrentSegments()');
+  assert.equal(run("selectedSubtitleIndex"),1);
+  assert.equal(page.element("#studioPreviewPlayBtn").disabled,false);
+  assert.equal(page.element("#studioPreviewTranslated").textContent,"乙");
+  search("甲");
+  assert.equal(run("selectedSubtitleIndex"),-1);
+});
+
+test("late audio metadata cannot start an obsolete cue after filtering or a file switch", () => {
+  const {run,page,search,play,plays,audio} = previewPage();
+  audio.readyState = 0;
+  play();
+  const first = page.listeners("#studioPreviewAudio").loadedmetadata.at(-1);
+  search("乙");
+  first();
+  assert.deepEqual(plays,[]);
+  play();
+  const second = page.listeners("#studioPreviewAudio").loadedmetadata.at(-1);
+  run('clearSubtitleTable(); currentAudioFile="b.wav"');
+  second();
+  assert.deepEqual(plays,[]);
+  assert.equal(page.element("#subtitleFilterMeta").textContent,"");
+  assert.equal(page.element("#subtitleSearchInput").value,"");
+});
+
+test("invalid cue bounds cannot start playback of the rest of a video", () => {
+  const {run,page,play,plays} = previewPage();
+  run('currentSubtitleSegments[0].end="00:00:00,200"; updateLiveSubtitlePreviews()');
+  assert.equal(page.element("#studioPreviewPlayBtn").disabled,true);
+  play();
+  assert.deepEqual(plays,[]);
+});
+
+test("virtualized search and speaker results reach the final match and edit only its original row", () => {
+  const {run,page,search} = previewPage();
+  run(`var shown=[], edits=[], realBuild=buildSubtitleRow, realCell=createEditableCell;
+    buildSubtitleRow=(segment,index)=>{shown.push(index); return realBuild(segment,index)};
+    createEditableCell=(value,placeholder,edit)=>{edits.push(edit); return realCell(value,placeholder,edit)};
+    renderSubtitles(Array.from({length:1404},(_,i)=>({id:i+1,sourceText:"line "+i,
+      speaker:i%2,translatedText:"文字"+i})),1404);
+    shown=[]; edits=[]; subtitleSpeakerFilter="1"`);
+  search("line");
+  assert.equal(run("subtitleVirtual.active"),true);
+  assert.equal(run("selectedSubtitleIndex"),1);
+  assert.equal(page.element("#subtitleFilterMeta").textContent,"匹配 702 / 1404 条");
+  assert.ok(run("shown.length > 0 && shown.length < 150 && shown.every(i => i%2 === 1)"));
+  run(`shown=[]; edits=[];
+    subtitleTableWrap.scrollTop=1e6; subtitleTableWrap.clientHeight=320;
+    subtitleRows.getBoundingClientRect=()=>({top:-subtitleTableWrap.scrollTop});
+    subtitleTableWrap.getBoundingClientRect=()=>({top:0});
+    syncSubtitleWindow()`);
+  assert.equal(run("shown.at(-1)"),1403);
+  run('edits.at(-2)("已修改")');
+  assert.equal(run("currentSubtitleSegments[1403].sourceText"),"已修改");
+  assert.equal(run("currentSubtitleSegments[701].sourceText"),"line 701");
+  run('selectSubtitleCue(1403); subtitleSpeakerFilter="all"');
+  page.listeners("#subtitleSearchClear").click[0]();
+  assert.equal(run("selectedSubtitleIndex"),1403);
+  assert.equal(run("subtitleVirtual.end"),1404);
+  assert.equal(page.element("#subtitleFilterMeta").textContent,"");
+});
+
+test("dragging the log panel stops on loss of focus and its keyboard size survives collapse", () => {
+  const { page,sandbox } = startPage();
+  const run = expression => vm.runInContext(expression,sandbox);
+  const fire = (type,event={}) => (page.windowEvents[type] || []).forEach(fn => fn(event));
+  const handle = page.listeners("#logResizeHandle");
+  const dock = page.element("#bottomLogDock");
+  dock.getBoundingClientRect = () => ({height:200});
+  handle.mousedown[0]({button:0,clientY:450,preventDefault(){}});
+  fire("mousemove",{clientY:330,buttons:1});
+  assert.equal(run("studioDockLastOpenHeight"),320);
+  fire("blur");
+  fire("mousemove",{clientY:690,buttons:0});
+  assert.equal(run("studioDockLastOpenHeight"),320);
+  assert.equal(page.element("#logResizeHandle").classList.contains("dragging"),false);
+  handle.keydown[0]({key:"ArrowUp",preventDefault(){}});
+  assert.equal(run("studioDockLastOpenHeight"),340);
+  page.listeners("#railLogToggle").click[0]();
+  assert.equal(dock.classList.contains("is-collapsed"),true);
+  page.listeners("#railLogToggle").click[0]();
+  assert.equal(dock.classList.contains("is-collapsed"),false);
+  assert.equal(run("Number(localStorage.getItem(STUDIO_DOCK_HEIGHT_KEY))"),340);
+});
+
+test("settings drawer opens and reopens at cold startup, unhiding the selected block", () => {
+  const {sandbox} = startPage();
+  const run = expression => vm.runInContext(expression,sandbox);
+  for (const section of ["asr","llm","style","llm"]) {
+    run(section+'SettingsBlock.classList.add("hidden")');
+    run('openModelSettings("'+section+'")');
+    assert.equal(run("settingsDrawerOpen && !settingsPanel.classList.contains('hidden')"),true);
+    assert.equal(run(section+'SettingsBlock.classList.contains("hidden")'),false);
+    run("closeModelSettings()");
+    assert.equal(run("settingsDrawerOpen"),false);
+  }
+});
+
+test("switching WAV files waits for new metadata even when readyState still belongs to the old WAV", () => {
+  const {run,page,audio,play,plays} = previewPage();
+  audio.readyState = 4;
+  run('studioPreviewAudio.dataset.loadedSrc=withServerToken("/data/audio/a.wav")');
+  play();
+  assert.deepEqual(plays,[1]);
+  run('stopStudioPreviewAudio(); currentAudioFile="data/audio/b.wav"; selectSubtitleCue(1)');
+  play();
+  assert.deepEqual(plays,[1]);
+  const ready = page.listeners("#studioPreviewAudio").loadedmetadata.at(-1);
+  audio.currentTime = 0;
+  ready();
+  assert.deepEqual(plays,[1,5.2]);
+  assert.equal(run("studioPreviewStopSec"),6.4);
+});
+
+test("recognition replaces the previous outputs and correction marker only after success", async () => {
+  const {run,pending}=editorPage();
+  run(`batchMode=false; currentJobId="a"; currentTranscriptFile="a.corrected.srt";
+    currentTranslatedFile="old.srt"; currentExportFile="old.mp4"; currentStage="exported";
+    editedCorrectedTranscriptFile=currentTranscriptFile; isCohereAsrSelectedAndSupported=()=>true;
+    loadRecentJobs=()=>{}; loadSubtitles=async()=>true;`);
+  const attempt=run("transcribeAudio({force:true})");
+  await settle();
+  pending.find(r=>r.url==="/api/transcribe").reply({error:"failed"},false);
+  await attempt;
+  assert.equal(run("currentExportFile"),"old.mp4");
+  const retry=run("transcribeAudio()");
+  await settle();
+  pending.filter(r=>r.url==="/api/transcribe").at(-1).reply({transcriptFile:"a.srt"});
+  await retry;
+  assert.equal(run("currentTranscriptFile"),"a.srt");
+  assert.equal(run("currentExportFile"),null);
+  assert.equal(run("currentTranslatedFile"),null);
+  assert.equal(run("editedCorrectedTranscriptFile"),null);
+});
+
+test("a saved proofreading change retires the displayed and batch MP4, even during a newer edit",async()=>{
+  for(const newer of [false,true]){
+    const {run,pending}=editorPage();
+    run(`batchSelectedIndex=0; currentJobId="A"; currentTranscriptFile="A.srt";
+      currentStage="exported"; currentTranslatedFile="old.srt"; currentExportFile="old.mp4";
+      Object.assign(batchItems[0], {exported:true,exportFile:"old.mp4"});
+      loadRecentJobs=()=>{}; renderSubtitles([{sourceText:"原",translatedText:"新"}],1); setSubtitleEditsDirty(true)`);
+    const save=run("saveSubtitleEdits({auto:true})");
+    if(newer)run('currentSubtitleSegments[0].translatedText="更新"; setSubtitleEditsDirty(true)');
+    pending[0].reply({saved:1,translatedFile:"new.srt"});
+    await save;
+    assert.equal(run("currentExportFile"),null);
+    assert.equal(run("currentStage"),"translated");
+    assert.equal(run("batchItems[0].exportFile"),"");
+    assert.equal(run("batchItems[0].exported"),false);
+    assert.equal(run("subtitleEditsDirty"),newer);
+  }
+});
+
+test("the translation confirmation explains where local and cloud providers process subtitles", async () => {
+  for (const provider of ["local", "openai-compatible"]) {
+    for (const force of [false, true]) {
+      const { sandbox, page } = startPage();
+      sandbox.settings = { provider, correctionMode: "standard", model: provider === "local" ? "hy-mt2-7b" : "model" };
+      const pending = vm.runInContext(`
+        currentTranscriptFile = "sample.srt";
+        currentStage = "${force ? "translated" : "transcribed"}";
+        getModelSettings = () => settings;
+        getModelConfigProblem = () => "";
+        translateSubtitles({ force: ${force} });
+      `, sandbox);
+      await settle();
+      const message = page.element("#appConfirmMessage").textContent;
+      if (provider === "local") {
+        assert.match(message, /不会上传/);
+        assert.doesNotMatch(message, /发送给/);
+      } else {
+        assert.match(message, /发送给/);
+        assert.doesNotMatch(message, /不会上传/);
+      }
+      page.listeners("#appConfirmSecondary").click.at(-1)();
+      await pending;
+    }
+  }
+});
+
+test("retranslation offers explicit correction only when available and preserves the safe default",async()=>{
+  for(const [provider,mode,action] of [
+    ["openai-compatible","standard","recorrect"],["openai-compatible","standard","translate"],
+    ["openai-compatible","standard","cancel"],["openai-compatible","off","translate"],["local","standard","translate"]
+  ]) {
+    const {sandbox,page}=startPage();
+    const run=x=>vm.runInContext(x,sandbox);
+    sandbox.settings={provider,correctionMode:mode,noApiKey:true,model:provider==="local"?"hy-mt2-7b":"model"};
+    run(`currentTranscriptFile="manual.corrected.srt"; currentJobId="sample"; currentStage="translated";
+      editedCorrectedTranscriptFile=currentTranscriptFile; getModelSettings=()=>settings; getModelConfigProblem=()=>"";
+      loadSubtitles=async()=>true; renderSubtitles=()=>{}; loadRecentJobs=()=>{}`);
+    const calls=[];
+    sandbox.fetch=async(url,init)=>{
+      if (url==="/api/translate" || url==="/api/correct-transcript") calls.push([url,JSON.parse(init.body)]);
+      return {ok:true,json:async()=>({correctedTranscriptFile:"new.corrected.srt",segments:[],count:0})};
+    };
+    const pending=page.listeners("#retranslateButton").click[0]();
+    await settle();
+    const available=provider!=="local" && mode!=="off";
+    assert.equal(page.element("#appConfirmAlternate").classList.contains("hidden"),!available);
+    assert.match(page.element("#appConfirmPrimary").textContent,/仅重译/);
+    if(available)assert.match(page.element("#appConfirmDetail").textContent,/手动/);
+    const id={recorrect:"Alternate",translate:"Primary",cancel:"Secondary"}[action];
+    page.listeners("#appConfirm"+id).click.at(-1)();
+    await pending;
+    if(action==="cancel"){assert.deepEqual(calls,[]);continue;}
+    const recorrect=action==="recorrect";
+    assert.deepEqual(calls.map(c=>c[0]),recorrect?["/api/correct-transcript","/api/translate"]:["/api/translate"]);
+    assert.ok(calls.every(c=>c[1].restart===true));
+    assert.equal(calls.at(-1)[1].file,recorrect?"new.corrected.srt":"manual.corrected.srt");
+  }
+});
+
+test("WMV files with empty or generic MIME types can be selected or dropped", () => {
+  const { sandbox } = startPage();
+  for (const name of ["测试.WMV", "test.wmv"]) {
+    sandbox.name = name;
+    assert.equal(vm.runInContext('isSupportedVideoFile({name, type: ""})', sandbox), true);
+    assert.equal(vm.runInContext('isSupportedVideoFile({name, type: "application/octet-stream"})', sandbox), true);
+    assert.equal(vm.runInContext("inferVideoMime(name)", sandbox), "video/x-ms-wmv");
+  }
+  assert.equal(vm.runInContext('isSupportedVideoFile({name:"test.wmv.txt"})', sandbox), false);
+});
+
+function switchProvider(page, provider) {
+  page.element("#llmProvider").value = provider;
+  page.listeners("#llmProvider").change[0]();
+}
+
+test("provider switching remembers pending cloud edits, the local selection and shared translation options after reload", async () => {
+  const cloud = { provider: "openai-compatible", baseUrl: "https://one.invalid/v1", apiKey: "dummy-a", model: "first", batchSize: 21 };
+  const responses = { "/api/local-llm/status": localStatus(), "/api/model-settings": { ok: true, settings: null } };
+  const { page, sandbox } = startPage({ savedSettings: { ...cloud, apiKey: "" }, responses });
+  page.element("#llmApiKey").value = cloud.apiKey;
+  await settle();
+  const current = () => vm.runInContext("getModelSettings()", sandbox);
+  page.element("#llmModel").value = "edited";
+  page.listeners("#llmModel").input[0]();
+  switchProvider(page, "local");
+  assert.equal(current().apiKey, "");
+  assert.equal(current().baseUrl, "");
+  assert.ok(!JSON.stringify(current()).includes("dummy-a"));
+  page.element("#localLlmModel").value = "hy-mt2-7b";
+  page.element("#translationGlossary").value = "shared terms";
+  page.element("#translationBatchSize").value = "6";
+  switchProvider(page, "claude");
+  assert.equal(current().apiKey, "");
+  page.element("#llmApiKey").value = "dummy-b";
+  page.element("#llmModel").value = "other";
+  switchProvider(page, "openai-compatible");
+  assert.equal(current().apiKey, "dummy-a");
+  assert.equal(current().model, "edited");
+  assert.equal(current().baseUrl, cloud.baseUrl);
+  assert.equal(current().batchSize, 21);
+  assert.equal(current().glossary, "shared terms");
+  assert.ok(!JSON.stringify(current()).includes("dummy-b"));
+  switchProvider(page, "local");
+  assert.equal(current().model, "hy-mt2-7b");
+  assert.equal(current().batchSize, 6);
+  vm.runInContext("saveModelSettings()", sandbox);
+  const savedSettings = JSON.parse(sandbox.localStorage.getItem("aiSubtitleModelSettings"));
+  assert.doesNotMatch(JSON.stringify(savedSettings), /dummy-a|dummy-b/);
+  const secureSettings = vm.runInContext("modelSettingsSnapshot()", sandbox);
+  const reopened = startPage({ savedSettings, responses: {
+    ...responses, "/api/model-settings": { settings: secureSettings }
+  } });
+  await settle();
+  const after = () => vm.runInContext("getModelSettings()", reopened.sandbox);
+  assert.equal(after().model, "hy-mt2-7b");
+  switchProvider(reopened.page, "openai-compatible");
+  assert.equal(after().apiKey, "dummy-a");
+  assert.equal(after().model, "edited");
+  switchProvider(reopened.page, "claude");
+  assert.equal(after().apiKey, "dummy-b");
+  assert.equal(after().model, "other");
+});
+
+test("new cloud keys stay session-only across provider switches and ordinary saves", () => {
+  const { page, sandbox } = startPage({ savedSettings: { provider: "openai", model: "cloud" } });
+  page.element("#llmApiKey").value = "session-test-only";
+  page.listeners("#llmApiKey").input[0]();
+  switchProvider(page, "custom");
+  assert.equal(page.element("#llmApiKey").value, "");
+  page.element("#llmApiKey").value = "persist-test";
+  switchProvider(page, "local");
+  vm.runInContext("saveModelSettings()", sandbox);
+  const stored = sandbox.localStorage.getItem("aiSubtitleModelSettings");
+  assert.ok(!stored.includes("session-test-only"));
+  assert.ok(!stored.includes("persist-test"));
+  switchProvider(page, "openai");
+  assert.equal(vm.runInContext("getModelSettings().sessionOnlyApiKey", sandbox), true);
+  assert.equal(page.element("#llmApiKey").value, "session-test-only");
+  switchProvider(page, "custom");
+  assert.equal(vm.runInContext("getModelSettings().sessionOnlyApiKey", sandbox), true);
+  assert.equal(page.element("#llmApiKey").value, "persist-test");
+});
+
+test("saved local model on the server beats an earlier default from the catalog", async () => {
+  const { page, sandbox } = startPage({ responses: { "/api/local-llm/status": localStatus() } });
+  await settle();
+  vm.runInContext('applyModelSettings({provider:"local", model:"hy-mt2-7b"})', sandbox);
+  assert.equal(page.element("#localLlmModel").value, "hy-mt2-7b");
+});
+
+test("a local startup profile does not wipe a surviving cloud configuration in browser storage", async () => {
+  const { page, sandbox } = startPage({
+    savedSettings: { provider: "openai-compatible", apiKey: "surviving-test", baseUrl: "https://saved.invalid", model: "custom-model" },
+    responses: { "/api/model-settings": { settings: { provider: "local", model: "hy-mt2-7b" } } }
+  });
+  await settle();
+  assert.equal(page.element("#llmProvider").value, "local");
+  switchProvider(page, "openai-compatible");
+  const active = vm.runInContext("getModelSettings()", sandbox);
+  assert.equal(active.apiKey, "surviving-test");
+  assert.equal(active.model, "custom-model");
+  assert.equal(active.baseUrl, "https://saved.invalid");
+});
+
+test("a slow settings load cannot undo a provider switch made during startup", async () => {
+  const { page } = startPage({
+    savedSettings: { provider: "openai", model: "current" },
+    responses: { "/api/model-settings": { settings: { provider: "gemini", model: "older" } } }
+  });
+  switchProvider(page, "local");
+  await settle();
+  assert.equal(page.element("#llmProvider").value, "local");
+});
+
+test("an old model list response cannot replace a newly selected provider's model", async () => {
+  const { page, sandbox } = startPage({ savedSettings: { provider: "openai", apiKey: "dummy-a", model: "first" } });
+  let finish;
+  sandbox.fetch = url => url === "/api/llm-models"
+    ? new Promise(resolve => { finish = resolve; })
+    : Promise.resolve({ ok: true, json: async () => ({}) });
+  sandbox.document.createDocumentFragment = () => ({ append() {} });
+  const pending = vm.runInContext("refreshLlmModels()", sandbox);
+  switchProvider(page, "claude");
+  page.element("#llmModel").value = "new-model";
+  finish({ ok: true, json: async () => ({ models: [{ id: "late-model" }] }) });
+  await pending;
+  assert.equal(page.element("#llmModel").value, "new-model");
+});
+
+test("a failed connection test for the previous provider does not block the current provider", async () => {
+  const { page, sandbox } = startPage({ savedSettings: { provider: "openai", apiKey: "dummy", model: "test" } });
+  let finish;
+  sandbox.fetch = url => url === "/api/test-llm"
+    ? new Promise(resolve => { finish = resolve; })
+    : Promise.resolve({ ok: true, json: async () => ({}) });
+  const pending = page.listeners("#testModelButton").click[0]();
+  switchProvider(page, "local");
+  finish({ ok: false, json: async () => ({ error: "previous connection failed" }) });
+  await pending;
+  assert.equal(vm.runInContext("lastLlmConfigError", sandbox), "");
+  assert.doesNotMatch(page.element("#settingsStatus").textContent, /previous connection failed/);
+});
+
+test("the pending autosave of the same settings does not invalidate a model list request", async () => {
+  const { page, sandbox } = startPage({ savedSettings: { provider: "openai", apiKey: "dummy", model: "" } });
+  let autosave, finish;
+  sandbox.setTimeout = (callback, delay) => { if (delay === 180) autosave = callback; };
+  sandbox.document.createDocumentFragment = () => ({ append() {} });
+  sandbox.fetch = url => url === "/api/llm-models"
+    ? new Promise(resolve => { finish = resolve; })
+    : Promise.resolve({ ok: true, json: async () => ({}) });
+  page.element("#llmModel").value = "";
+  page.listeners("#llmModel").input[0]();
+  const pending = vm.runInContext("refreshLlmModels()", sandbox);
+  autosave();
+  finish({ ok: true, json: async () => ({ models: [{ id: "chosen-model" }] }) });
+  await pending;
+  assert.equal(page.element("#llmModel").value, "chosen-model");
+});
+
+test("an immediate switch during cold startup preserves the cloud profile still loading from disk", async () => {
+  const cloud = { provider: "gemini", model: "saved-cloud-model", apiKey: "disk-only-demo", baseUrl: "https://example.invalid/v1" };
+  const { page, sandbox } = startPage({ responses: { "/api/model-settings": { settings: cloud } } });
+  const writes = [];
+  sandbox.fetch = async (url, options) => {
+    if (url === "/api/model-settings" && options?.method === "POST") writes.push(JSON.parse(options.body).settings);
+    return { ok: true, json: async () => ({}) };
+  };
+  switchProvider(page, "local");
+  await settle();
+  assert.equal(page.element("#llmProvider").value, "local");
+  assert.equal(writes.at(-1).provider, "local");
+  assert.equal(writes.at(-1).providerProfiles.gemini.apiKey, "disk-only-demo");
+  switchProvider(page, "gemini");
+  assert.equal(page.element("#llmModel").value, "saved-cloud-model");
+  assert.equal(page.element("#llmApiKey").value, "disk-only-demo");
+});
+
+test("pending cloud form edits take priority over the startup read", async () => {
+  const { page, sandbox } = startPage({ responses: { "/api/model-settings": {
+    settings: { provider: "gemini", model: "old-model", apiKey: "old-demo" }
+  } } });
+  page.element("#llmApiKey").value = "new-demo";
+  page.listeners("#llmApiKey").input[0]();
+  page.element("#llmModel").value = "new-model";
+  page.listeners("#llmModel").input[0]();
+  switchProvider(page, "local");
+  await settle();
+  switchProvider(page, "gemini");
+  assert.equal(vm.runInContext("getModelSettings().apiKey", sandbox), "new-demo");
+  assert.equal(page.element("#llmModel").value, "new-model");
+});
+
+test("new keys default to session only and browser storage never retains an HF token", async () => {
+  const { page, sandbox } = startPage();
+  assert.equal(vm.runInContext("getModelSettings().sessionOnlyApiKey", sandbox), true);
+  assert.equal(vm.runInContext("getAsrSettings().sessionOnlyHfToken", sandbox), true);
+  page.element("#asrHfToken").value = "synthetic-private";
+  page.listeners("#asrHfToken").input[0]();
+  assert.doesNotMatch(sandbox.localStorage.getItem("aiSubtitleAsrSettings"), /synthetic-private|hfToken/);
+  assert.equal(vm.runInContext("getAsrSettings().hfToken", sandbox), "synthetic-private");
+});
+
+test("late settings response cannot erase a newly entered HF token", async () => {
+  const { page, sandbox } = startPage({ responses: {
+    "/api/app-settings": { settings: { updatedAt: Date.now() + 60000, asr: { hfToken: "old-value", sessionOnlyHfToken: false } } }
+  } });
+  page.element("#asrHfToken").value = "new-value";
+  page.listeners("#asrHfToken").input[0]();
+  await settle();
+  assert.equal(page.element("#asrHfToken").value, "new-value");
+  assert.doesNotMatch(sandbox.localStorage.getItem("aiSubtitleAsrSettings"), /old-value|new-value/);
+});
+
+test("old browser credentials wait for consent and only the confirmed key is removed", async () => {
+  const old = { provider: "openai", model: "old", apiKey: "example-legacy", providerProfiles: {
+    claude: { apiKey: "other-legacy" }
+  } };
+  const { page, sandbox } = startPage({ savedSettings: old, responses: { "/api/model-settings": { ok: true, settings: null } } });
+  const commands = [];
+  let success = false;
+  sandbox.fetch = async (_url, options) => {
+    const { credential } = JSON.parse(options.body);
+    if (!credential) return { ok: true, json: async () => ({ ok: true }) };
+    commands.push(credential);
+    return { ok: success, json: async () => ({ ok: success, id: credential.id, value: credential.value,
+      credential: { kind: "locked", baseUrl: credential.baseUrl } }) };
+  };
+  await settle();
+  assert.equal(commands.length, 0);
+  assert.equal(page.element("#modelCredentialAction").textContent, "迁移旧密钥");
+  const click = page.listeners("#modelCredentialAction").click[0];
+  const pending = click();
+  await settle();
+  assert.match(page.element("#appConfirmMessage").textContent, /明文/);
+  page.listeners("#appConfirmSecondary").click.at(-1)();
+  await pending;
+  assert.equal(commands.length, 0);
+  sandbox.showAppConfirm = async () => true;
+  await click();
+  assert.equal(commands[0].action, "remember");
+  assert.equal(commands[0].value, old.apiKey);
+  assert.equal(JSON.parse(sandbox.localStorage.getItem("aiSubtitleModelSettings")).apiKey, old.apiKey);
+  success = true;
+  await click();
+  const stored = sandbox.localStorage.getItem("aiSubtitleModelSettings");
+  assert.doesNotMatch(stored, /example-legacy/);
+  assert.match(stored, /other-legacy/);
+  assert.equal(page.element("#modelCredentialAction").textContent, "已记住");
+});
+
+test("HF migration only on confirmation, denied access does not retry on save", async () => {
+  const { page, sandbox } = startPage({ responses: {
+    "/api/app-settings": { ok: true, settings: { asr: { hfToken: "" }, updatedAt: 1 },
+      credentials: { pyannote: { kind: "legacy", baseUrl: "" } } },
+    "/api/model-settings": { ok: true, settings: null }
+  } });
+  await settle();
+  const commands = [];
+  sandbox.fetch = async (url, options) => {
+    const { credential } = JSON.parse(options.body);
+    if (!credential) return { ok: true, json: async () => ({ ok: true }) };
+    commands.push(credential);
+    assert.equal(url, "/api/app-settings");
+    return { ok: false, json: async () => ({ ok: false }) };
+  };
+  assert.equal(page.element("#asrCredentialAction").textContent, "迁移旧密钥");
+  sandbox.showAppConfirm = async () => false;
+  await page.listeners("#asrCredentialAction").click[0]();
+  assert.equal(commands.length, 0);
+  sandbox.showAppConfirm = async () => true;
+  await page.listeners("#asrCredentialAction").click[0]();
+  assert.deepEqual(commands, [{ action: "migrate", id: "pyannote", baseUrl: "" }]);
+  await page.listeners("#saveSettingsButton").click[0]();
+  assert.equal(commands.length, 1);
+  assert.equal(page.element("#asrCredentialAction").textContent, "迁移旧密钥");
+  assert.match(page.element("#credentialWarning").textContent, /未完成/);
+});
+
+test("saving preferences does not remember a new key, explicit remember and forget stay scoped", async () => {
+  const { page, sandbox } = startPage({ responses: {
+    "/api/model-settings": { ok: true, settings: { provider: "openai", model: "sample" } },
+    "/api/app-settings": { ok: true, settings: null }
+  } });
+  await settle();
+  const actions = [];
+  sandbox.fetch = async (_url, options) => {
+    const { credential } = JSON.parse(options.body);
+    if (!credential) return { ok: true, json: async () => ({ ok: true }) };
+    actions.push(credential.action);
+    return { ok: true, json: async () => ({ ok: true, id: credential.id, value: credential.value,
+      credential: credential.action === "forget" ? null : { kind: "locked", baseUrl: credential.baseUrl } }) };
+  };
+  sandbox.showAppConfirm = async () => true;
+  page.element("#llmApiKey").value = "new-test-value";
+  page.listeners("#llmApiKey").input[0]();
+  await page.listeners("#saveSettingsButton").click[0]();
+  assert.deepEqual(actions, []);
+  await page.listeners("#modelCredentialAction").click[0]();
+  assert.deepEqual(actions, ["remember"]);
+  assert.equal(page.element("#modelCredentialAction").textContent, "已记住");
+  assert.doesNotMatch(sandbox.localStorage.getItem("aiSubtitleModelSettings"), /new-test-value/);
+  page.element("#llmBaseUrl").value = "https://other.invalid";
+  page.listeners("#llmBaseUrl").input[0]();
+  assert.equal(page.element("#llmApiKey").value, "");
+  assert.equal(page.element("#modelCredentialAction").disabled, true);
+  await page.listeners("#modelCredentialForget").click[0]();
+  assert.deepEqual(actions, ["remember", "forget"]);
+  assert.equal(page.element("#modelCredentialAction").textContent, "记住密钥");
+});
+
+test("migrating a disk HF token does not delete a different browser credential", async () => {
+  const { page, sandbox } = startPage({ savedAsrSettings: { hfToken: "other-copy" }, responses: {
+    "/api/app-settings": { ok: true, settings: { asr: {}, updatedAt: 1 },
+      credentials: { pyannote: { kind: "legacy", baseUrl: "" } } }
+  } });
+  await settle();
+  sandbox.showAppConfirm = async () => true;
+  sandbox.fetch = async () => ({ ok: true, json: async () => ({ ok: true, id: "pyannote",
+    value: "migrated", credential: { kind: "locked", baseUrl: "" } }) });
+  await page.listeners("#asrCredentialAction").click[0]();
+  assert.equal(page.element("#asrHfToken").value, "migrated");
+  assert.match(sandbox.localStorage.getItem("aiSubtitleAsrSettings"), /other-copy/);
+  assert.match(page.element("#credentialWarning").textContent, /不同的旧密钥/);
+});
+
+test("an unlock response arriving after a provider switch never populates the next provider", async () => {
+  const baseUrl = "https://example.invalid";
+  const { page, sandbox } = startPage({ responses: {
+    "/api/model-settings": { ok: true, settings: { provider: "openai", baseUrl, model: "cloud" },
+      credentials: { openai: { kind: "locked", baseUrl } } }
+  } });
+  await settle();
+  assert.equal(page.element("#modelCredentialAction").textContent, "解锁密钥");
+  sandbox.showAppConfirm = async () => true;
+  let finish;
+  sandbox.fetch = async (_url, options) => {
+    const { credential } = JSON.parse(options.body);
+    if (!credential) return { ok: true, json: async () => ({ ok: true }) };
+    assert.equal(credential.action, "unlock");
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const pending = page.listeners("#modelCredentialAction").click[0]();
+  await settle();
+  switchProvider(page, "claude");
+  finish({ ok: true, json: async () => ({ ok: true, id: "openai", value: "for-first-only",
+    credential: { kind: "locked", baseUrl } }) });
+  await pending;
+  assert.equal(page.element("#llmApiKey").value, "");
+  assert.doesNotMatch(sandbox.localStorage.getItem("aiSubtitleModelSettings"), /for-first-only/);
+});
+
+test("failed initial model read prevents automatic saves from clearing existing provider secrets", async () => {
+  const { page, sandbox } = startPage();
+  let posts = 0;
+  sandbox.fetch = async (_url, options) => {
+    if (options?.method === "POST") posts++;
+    return { ok: false, json: async () => ({ error: "locked" }) };
+  };
+  await vm.runInContext("loadPersistedModelSettings()", sandbox);
+  switchProvider(page, "local");
+  await settle();
+  assert.equal(posts, 0);
+  assert.match(page.element("#credentialWarning").textContent, /暂停写入/);
+});
+
+test("legal notices load on demand from local files and stay plain text", async () => {
+  const { page, sandbox } = startPage();
+  await settle();
+  const requests = [];
+  const sample = "<b>test notice</b>";
+  sandbox.fetch = async url => {
+    requests.push(url);
+    return { ok: true, text: async () => sample };
+  };
+  for (const [id, file] of [
+    ["projectLicense", "/LICENSE"], ["projectNotices", "/NOTICE.md"],
+    ["featherLicense", "/licenses/Feather-MIT.txt"],
+    ["pythonLicense", "/licenses/Python-runtime.txt"], ["videoCaptionerLicense", "/licenses/VideoCaptioner-GPL-3.0.txt"]
+  ]) {
+    const block = page.element("#" + id);
+    block.open = true;
+    const toggle = page.listeners("#" + id).toggle[0];
+    await toggle();
+    await toggle();
+    assert.equal(requests.at(-1), file);
+    assert.equal(block.querySelector("pre").textContent, sample);
+    assert.equal(block.querySelector("pre").innerHTML, "");
+  }
+  assert.equal(requests.length, 5);
+});
