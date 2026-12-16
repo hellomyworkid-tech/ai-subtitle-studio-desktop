@@ -9,6 +9,7 @@
 <p align="center">
   <a href="README.en.md">English</a> ·
   <a href="#字幕工作流">字幕工作流</a> ·
+  <a href="#界面预览">界面预览</a> ·
   <a href="https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/issues/new/choose">功能建议</a> ·
   <a href="SECURITY.md">安全反馈</a>
 </p>
@@ -27,6 +28,20 @@ AI 字幕工坊把听写、校对、翻译和导出放在同一处。制作双�
 | 校对 | 分句试听，调整原文、断句和时间，按需使用 AI 校正 |
 | 翻译 | 选择本地模型或云端服务，对照原文编辑译文 |
 | 导出 | 保存原文、译文或双语字幕，支持 SRT、ASS、VTT，也可将字幕压入视频 |
+
+## 界面预览
+
+**双语校对 · 暗房主题**
+
+对照英文原文和中文译文，选中一行即可在右侧预览这句字幕。
+
+![Windows 版双语校对界面，左侧按时间排列原文和译文，右侧显示选中句的预览和术语库](docs/screenshots/review.png)
+
+**样式预览与压制导出 · 晨光主题**
+
+分别调整两行字幕的字号和颜色，预览效果后再将字幕压入视频。
+
+![Windows 版导出界面，预览区显示黄色中文译文和白色英文原文，下方可设置画质、字体和描边](docs/screenshots/export.png)
 
 ## 软件许可
 

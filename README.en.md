@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="README.md">简体中文</a> ·
+  <a href="#screenshots">Screenshots</a> ·
   <a href="https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/issues/new/choose">Feature requests</a> ·
   <a href="SECURITY.md">Security</a>
 </p>
@@ -24,6 +25,20 @@ The development build lets you replay a line of dialogue, correct the transcript
 | Review | Replay individual cues, adjust text and timing, and optionally use AI proofreading |
 | Translate | Choose a local model or cloud provider and edit translations alongside the original |
 | Export | Save original, translated, or bilingual subtitles in SRT, ASS, or VTT format, or burn captions into video |
+
+## Screenshots
+
+**Bilingual review · Dark theme**
+
+Compare the English dialogue with its Chinese translation. Select a line to preview both subtitles on the right.
+
+![Windows editor with timed English and Chinese subtitles side by side, a preview of the selected line, and a glossary](docs/screenshots/review.png)
+
+**Style preview and export · Light theme**
+
+Set the size and color of each line separately, then preview the result before burning the subtitles into the video.
+
+![Windows export view with yellow Chinese text above white English text and controls for video quality, font, and outline](docs/screenshots/export.png)
 
 ## Build from source
 
