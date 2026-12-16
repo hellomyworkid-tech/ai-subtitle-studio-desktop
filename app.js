@@ -209,6 +209,7 @@ const downloadXxlEngineButton = document.querySelector("#downloadXxlEngineButton
 const xxlEngineMissingHint = document.querySelector("#xxlEngineMissingHint");
 const downloadAsrModel = document.querySelector("#downloadAsrModel");
 const downloadAsrButton = document.querySelector("#downloadAsrButton");
+const whisperDownloadStatus = document.querySelector("#whisperDownloadStatus");
 const deleteAsrModelButton = document.querySelector("#deleteAsrModelButton");
 const refreshAsrModelsButton = document.querySelector("#refreshAsrModelsButton");
 const asrModelStatus = document.querySelector("#asrModelStatus");
@@ -1390,7 +1391,7 @@ function updateAudioStage() {
   status.textContent = "\u89c6\u9891\u5df2\u5bfc\u5165\uff0c\u53ef\u4ee5\u63d0\u53d6\u97f3\u9891";
 }
 
-function beginTask(jobId = currentJobId, { continueLog = false } = {}) {
+function beginTask(jobId = currentJobId, { continueLog = false, onProgress } = {}) {
   activeTaskController = new AbortController();
   activeTaskId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   activeTaskJobId = jobId || "";
@@ -1414,7 +1415,7 @@ function beginTask(jobId = currentJobId, { continueLog = false } = {}) {
   if (typeof setStudioDockTab === "function") {
     setStudioDockTab(typeof batchMode !== "undefined" && batchMode ? "batch" : "log");
   }
-  startTaskLogPolling();
+  startTaskLogPolling(onProgress);
   return activeTaskController;
 }
 
@@ -1424,9 +1425,9 @@ function getActiveTaskDisplayName() {
   return isPlaceholderValue(displayName) ? "" : displayName;
 }
 
-function beginUtilityProgress(title, detail, startPercent = 12, maxPercent = 88) {
+function beginUtilityProgress(title, detail, startPercent = 12, maxPercent = 88, onProgress) {
   clearUtilityProgress();
-  const controller = beginTask("");
+  const controller = beginTask("", { onProgress });
   queueEmpty.classList.add("hidden");
   taskRow.classList.remove("hidden");
   taskName.textContent = title;
@@ -1514,7 +1515,7 @@ async function flushTaskLog(taskId) {
   }
 }
 
-function startTaskLogPolling() {
+function startTaskLogPolling(onProgress) {
   stopTaskLogPolling();
   taskLogPollTimer = window.setInterval(async () => {
     // Read the task id live each tick: in batch mode every file is its own
@@ -1532,7 +1533,7 @@ function startTaskLogPolling() {
         signal: pollController.signal
       });
       const result = await response.json();
-      if (!response.ok) {
+      if (taskId !== activeTaskId || !response.ok) {
         return;
       }
       taskLogPollFailures = 0;
@@ -1551,6 +1552,7 @@ function startTaskLogPolling() {
         entry.logs = result.logs;
         renderTaskLogs();
       }
+      if (result.progress) onProgress?.(result.progress);
       // In batch mode the status/detail/progress are driven by the batch loop
       // (setStep). Let the poll only refresh the rolling log box here.
       if (batchMode) {
@@ -1595,9 +1597,11 @@ function startTaskLogPolling() {
     } catch {
       // Keep UI responsive on transient failures, but surface a persistent
       // local-service outage after several consecutive failed polls.
+      if (taskId !== activeTaskId) return;
       taskLogPollFailures += 1;
       if (taskLogPollFailures >= 5 && !taskLogServerUnreachable) {
         taskLogServerUnreachable = true;
+        onProgress?.({ detail: "本地服务未响应，正在重试连接…" });
         taskDetail.textContent = "\u672c\u5730\u670d\u52a1\u672a\u54cd\u5e94\uff0c\u4efb\u52a1\u72b6\u6001\u672a\u77e5\uff1b\u82e5\u6301\u7eed\u65e0\u54cd\u5e94\uff0c\u8bf7\u91cd\u542f\u5e94\u7528";
       }
     } finally {
@@ -2591,8 +2595,12 @@ asrDevice.addEventListener("change", async () => {
   }
 });
 
-refreshAsrModelsButton.addEventListener("click", refreshAsrModels);
+refreshAsrModelsButton.addEventListener("click", () => {
+  resetWhisperDownloadStatus();
+  return refreshAsrModels();
+});
 downloadAsrButton.addEventListener("click", downloadSelectedAsrModel);
+downloadAsrModel.addEventListener("change", resetWhisperDownloadStatus);
 deleteAsrModelButton.addEventListener("click", deleteSelectedAsrModel);
 installDenoiseButton.addEventListener("click", installDenoiseDependency);
 downloadXxlEngineButton.addEventListener("click", downloadXxlEngine);
@@ -5997,7 +6005,7 @@ function updateAsrSelectionStatus(count = downloadedAsrModelCount) {
     ? `已下载 ${count} 个模型，当前识别使用：${selected}`
     : `已下载 ${count} 个模型，请选择识别模型`;
 }
-async function refreshAsrModels() {
+async function refreshAsrModels(models) {
   resetDeleteAsrConfirm();
   // The XXL engine and Cohere ASR rows ride the same refresh cycle as the model list.
   refreshXxlEngineStatus();
@@ -6011,10 +6019,13 @@ async function refreshAsrModels() {
   const savedModel = normalizeAsrModel(asrModel.value || savedAsrSettings.model);
   asrModelStatus.textContent = "\u6b63\u5728\u68c0\u67e5\u672c\u673a\u6a21\u578b";
   try {
-    const response = await fetch("/api/asr-models");
-    const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || "\u68c0\u67e5\u6a21\u578b\u5931\u8d25");
+    let result = { models };
+    if (!models) {
+      const response = await fetch("/api/asr-models");
+      result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || "检查模型失败");
+      }
     }
 
     const downloaded = result.models.filter((model) => model.downloaded);
@@ -6053,7 +6064,7 @@ async function refreshAsrModels() {
     if (recommendedMissing) {
       downloadAsrModel.value = recommendedMissing.id;
     }
-    downloadAsrButton.disabled = missing.length === 0;
+    downloadAsrButton.disabled = downloadAsrModel.disabled || missing.length === 0;
     updateAsrSelectionStatus(downloaded.length);
   } catch (error) {
     asrModelStatus.textContent = formatFetchError(error);
@@ -6062,6 +6073,7 @@ async function refreshAsrModels() {
 }
 
 async function deleteSelectedAsrModel() {
+  resetWhisperDownloadStatus();
   const model = asrModel.value;
   if (!model) {
     asrModelStatus.textContent = "\u6ca1\u6709\u53ef\u5220\u9664\u7684\u672c\u5730\u6a21\u578b";
@@ -6120,22 +6132,35 @@ async function deleteSelectedAsrModel() {
   }
 }
 
+function resetWhisperDownloadStatus() {
+  downloadAsrButton.textContent = "下载";
+  setState(whisperDownloadStatus, "");
+}
+
 async function downloadSelectedAsrModel() {
+  if (downloadAsrButton.disabled) return;
   const model = downloadAsrModel.value;
-  if (!model) {
-    asrModelStatus.textContent = "\u8bf7\u5148\u9009\u62e9\u8981\u4e0b\u8f7d\u7684\u6a21\u578b";
+  const title = "Whisper " + model;
+  if (!model || activeTaskController || batchActive) {
+    setState(whisperDownloadStatus, !model ? "请先选择要下载的模型" : "请等当前任务完成或停止后再下载", "error");
     return;
   }
 
-  if (!(await validateCudaSelection())) {
-    asrModelStatus.textContent = "\u5df2\u9009\u62e9 NVIDIA CUDA\uff0c\u4f46\u5f53\u524d\u73af\u5883\u4e0d\u53ef\u7528\u3002\u8bf7\u5207\u6362\u5230 CPU\uff0c\u6216\u5b89\u88c5 CUDA \u540e\u518d\u4e0b\u8f7d\u3002";
-    return;
-  }
-
+  // The same weights work on CPU and CUDA. Check GPU readiness at recognition time.
+  const preparing = "正在准备识别环境，首次使用可能需要几分钟。";
+  const showProgress = ({ detail, bytes, totalBytes, percent }) => {
+    const transferring = bytes > 0 && totalBytes > 0;
+    downloadAsrButton.textContent = transferring ? "下载中 " + Math.round(percent) + "%" : "准备中…";
+    const status = transferring ? "已下载 " + formatBytes(bytes) + " / " + formatBytes(totalBytes) : detail;
+    setState(whisperDownloadStatus, title + " · " + status);
+  };
   downloadAsrButton.disabled = true;
+  downloadAsrModel.disabled = true;
   refreshAsrModelsButton.disabled = true;
-  const controller = beginUtilityProgress(`Whisper ${model}`, `\u6b63\u5728\u4e0b\u8f7d ${model}\uff0c\u9996\u6b21\u53ef\u80fd\u9700\u8981\u51e0\u5206\u949f`, 2, 2);
-  asrModelStatus.textContent = `\u6b63\u5728\u4e0b\u8f7d ${model}\uff0c\u9996\u6b21\u53ef\u80fd\u9700\u8981\u51e0\u5206\u949f`;
+  deleteAsrModelButton.disabled = true;
+  showProgress({ detail: preparing });
+  const controller = beginUtilityProgress(title, preparing, 0, 0, showProgress);
+  let completed = false;
   try {
     const response = await fetch("/api/asr-models/download", {
       method: "POST",
@@ -6148,27 +6173,31 @@ async function downloadSelectedAsrModel() {
       signal: controller.signal
     });
     const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || "\u4e0b\u8f7d\u5931\u8d25");
+    if (!response.ok || !result.ok) {
+      throw new Error(result.error || "模型服务未返回成功结果");
     }
-    asrModelStatus.textContent = `${result.model} \u4e0b\u8f7d\u5b8c\u6210`;
-    finishUtilityProgress(`Whisper ${result.model}`, "\u6a21\u578b\u4e0b\u8f7d\u5b8c\u6210", true);
-    await refreshAsrModels();
+    completed = true;
+    if (controller === activeTaskController) finishUtilityProgress(title, "模型下载完成", true);
+    await refreshAsrModels(result.models);
     asrModel.value = result.model;
-    updateAsrSelectionStatus();
-    saveAsrSettings();
-  } catch (error) {
-    if (isAbortError(error)) {
-      asrModelStatus.textContent = text.cancelled;
-      finishUtilityProgress(text.cancelled, "\u6a21\u578b\u4e0b\u8f7d\u5df2\u505c\u6b62", false);
+    if (asrModel.value !== model) {
+      setState(whisperDownloadStatus, title + " 已下载，请刷新模型列表后选择。");
       return;
     }
-    const message = formatFetchError(error);
-    asrModelStatus.textContent = message;
-    finishUtilityProgress(`Whisper ${model}`, message, false);
-    downloadAsrButton.disabled = false;
+    updateAsrSelectionStatus();
+    saveAsrSettings();
+    setState(whisperDownloadStatus, title + " 已下载并选为识别模型", "ok");
+  } catch (error) {
+    const cancelled = controller.signal.aborted || error.name === "AbortError";
+    const message = cancelled ? "下载已停止，可重新下载以继续。" : "下载失败：" + formatFetchError(error);
+    setState(whisperDownloadStatus, title + " · " + message, cancelled ? "" : "error");
+    if (controller === activeTaskController) finishUtilityProgress(cancelled ? text.cancelled : title, message, false);
   } finally {
+    downloadAsrModel.disabled = false;
+    downloadAsrButton.disabled = downloadAsrModel.selectedOptions[0]?.disabled === true;
+    downloadAsrButton.textContent = completed ? "下载" : "重试";
     refreshAsrModelsButton.disabled = false;
+    deleteAsrModelButton.disabled = asrModel.disabled;
   }
 }
 

@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import http.client
 import urllib.parse
 import json
 import os
@@ -17,7 +18,7 @@ MLX_REQUIRED_FILES = ["config.json", "weights.npz"]
 CHUNK_SIZE = 1024 * 1024
 REQUEST_TIMEOUT = 45
 MAX_METADATA_RETRIES = 4
-MAX_FILE_RETRIES = 3
+MAX_STALLED_ATTEMPTS = 3
 
 # Model name -> Hugging Face repo. Mirrors faster-whisper's own _MODELS table
 # (faster_whisper.utils) so names like "turbo" resolve to repos that actually
@@ -226,12 +227,15 @@ def main() -> int:
             part.unlink()
             offset = 0
 
-        error = None
-        for attempt in range(1, MAX_FILE_RETRIES + 1):
+        # A flaky connection can still make steady progress on a large model.
+        # Count consecutive failures without new bytes, not successful resumes.
+        high_water = offset
+        stalled = 0
+        etag = None
+        while True:
             offset = part.stat().st_size if part.exists() else 0
-            if offset > expected_size:
-                part.unlink()
-                offset = 0
+            if offset == expected_size and part.exists():
+                break
 
             url = f"{endpoint}/{repo_id}/resolve/main/{name}"
             headers = {"User-Agent": "AI-Subtitle-Studio/0.1"}
@@ -240,47 +244,40 @@ def main() -> int:
 
             try:
                 request = urllib.request.Request(url, headers=headers)
-                response = urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT)
-                if offset and getattr(response, "status", 200) != 206:
-                    part.unlink(missing_ok=True)
-                    offset = 0
-                    headers.pop("Range", None)
-                    request = urllib.request.Request(url, headers=headers)
-                    response = urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT)
-
-                file_bytes = offset
-                etag = response.headers.get("ETag")
-                with response, part.open("ab" if offset else "wb") as output:
-                    while True:
-                        chunk = response.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        output.write(chunk)
-                        file_bytes += len(chunk)
-                        current_total = completed_bytes + file_bytes
-                        now = time.monotonic()
-                        elapsed = max(0.001, now - last_report_at) if last_report_at else max(0.001, now - started_at)
-                        speed = (current_total - last_report_bytes) / elapsed
-                        if now - last_report_at >= 0.5 or current_total >= total_size:
-                            report_progress(args.model, name, index, len(files), current_total, total_size, file_bytes, expected_size, speed)
-                            last_report_at = now
-                            last_report_bytes = current_total
-                error = None
+                with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+                    if offset and response.status != 206:
+                        # A server ignoring Range returned the entire file.
+                        offset = 0
+                    file_bytes = offset
+                    etag = response.headers.get("ETag")
+                    with part.open("ab" if offset else "wb") as output:
+                        while True:
+                            chunk = response.read(CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            output.write(chunk)
+                            file_bytes += len(chunk)
+                            current_total = completed_bytes + file_bytes
+                            now = time.monotonic()
+                            elapsed = max(0.001, now - last_report_at) if last_report_at else max(0.001, now - started_at)
+                            speed = (current_total - last_report_bytes) / elapsed
+                            if now - last_report_at >= 0.5 or current_total >= total_size:
+                                report_progress(args.model, name, index, len(files), current_total, total_size, file_bytes, expected_size, speed)
+                                last_report_at = now
+                                last_report_bytes = current_total
+                if file_bytes < expected_size:
+                    raise EOFError("Incomplete response")
                 break
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                error = exc
-                if attempt < MAX_FILE_RETRIES:
-                    print(
-                        f"Download retry {attempt}/{MAX_FILE_RETRIES} for {name}: {type(exc).__name__}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    time.sleep(min(12, 3 * attempt))
-                    continue
-
-        if error is not None:
-            print(json.dumps({"ok": False, "error": f"Failed to download {name} after {MAX_FILE_RETRIES} attempts: {type(error).__name__}"}, ensure_ascii=False), file=sys.stderr)
-            return 46
+            except (urllib.error.URLError, OSError, http.client.IncompleteRead, EOFError) as exc:
+                saved = part.stat().st_size if part.exists() else 0
+                stalled = 0 if saved > high_water else stalled + 1
+                high_water = max(high_water, saved)
+                if stalled >= MAX_STALLED_ATTEMPTS:
+                    error = f"{name} 连续 {stalled} 次未收到新数据（{type(exc).__name__}），请检查网络后点击重试。"
+                    print(json.dumps({"ok": False, "error": error}, ensure_ascii=False), file=sys.stderr)
+                    return 46
+                print(f"正在重试 {name}，断点 {saved} 字节（{type(exc).__name__}）", file=sys.stderr, flush=True)
+                time.sleep(2 ** (1 + stalled))
 
         if part.stat().st_size != expected_size:
             print(

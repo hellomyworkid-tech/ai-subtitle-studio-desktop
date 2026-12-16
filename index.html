@@ -471,7 +471,8 @@
                     </label>
                     <div class="settings-button-row whisper-asr-field">
                       <button class="secondary-button" type="button" id="refreshAsrModelsButton">刷新</button>
-                      <button class="primary-button" type="button" id="downloadAsrButton">下载</button>
+                      <button class="primary-button" type="button" id="downloadAsrButton" aria-describedby="whisperDownloadStatus">下载</button>
+                      <span class="settings-note" id="whisperDownloadStatus" role="status" aria-live="polite"></span>
                     </div>
                     <label>
                       <span>运行设备</span>

@@ -353,6 +353,77 @@ test("a launch with Cohere ASR and no downloaded model enables download and does
   assert.match(page.element("#cohereAsrStatus").textContent, /未下载/);
 });
 
+test("Whisper download starts without CUDA, shows inline progress, and ignores late polls", async () => {
+  const { page, sandbox } = startPage();
+  const button = page.element("#downloadAsrButton");
+  const picker = page.element("#downloadAsrModel");
+  const status = page.element("#whisperDownloadStatus");
+  const click = page.listeners("#downloadAsrButton").click[0];
+  picker.value = "base";
+  page.element("#asrDevice").value = "cuda";
+  let tick, finish, delayedPoll;
+  sandbox.setInterval = fn => { tick = fn; return 1; };
+  let requests = 0;
+  sandbox.fetch = (url, init) => {
+    if (url === "/api/asr-models/download") {
+      requests++;
+      assert.equal(JSON.parse(init.body).model, "base");
+      return new Promise(resolve => { finish = resolve; });
+    }
+    if (url.startsWith("/api/tasks/status")) {
+      return new Promise(resolve => { delayedPoll = resolve; });
+    }
+    return new Promise(() => {});
+  };
+  const download = click();
+  assert.equal(button.disabled, true);
+  assert.equal(picker.disabled, true);
+  assert.match(status.textContent, /base.*准备/);
+  await click();
+  assert.equal(requests, 1);
+  const poll = tick();
+  const response = { ok: true, json: async () => ({ progress: { bytes: 1024, totalBytes: 4096, percent: 25 } }) };
+  delayedPoll(response);
+  await poll;
+  assert.match(button.textContent, /25%/);
+  assert.match(status.textContent, /1\.0 KB.*4\.0 KB/);
+  const late = tick();
+  const reply = delayedPoll;
+  finish({ ok: true, json: async () => ({ ok: true, model: "base", models: [
+    { id: "base", label: "base", downloaded: true }, { id: "tiny", label: "tiny", downloaded: false }
+  ] }) });
+  await download;
+  reply(response);
+  await late;
+  assert.match(status.textContent, /base.*已下载/);
+  assert.equal(page.element("#asrModel").value, "base");
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "下载");
+  assert.equal(picker.disabled, false);
+});
+
+test("Whisper download failures and cancellations both re-enable retry next to the picker", async () => {
+  const { page, sandbox } = startPage();
+  const picker = page.element("#downloadAsrModel");
+  const button = page.element("#downloadAsrButton");
+  const status = page.element("#whisperDownloadStatus");
+  const click = page.listeners("#downloadAsrButton").click[0];
+  picker.value = "base";
+  sandbox.fetch = async () => ({ ok: false, json: async () => ({ error: "SSLError" }) });
+  await click();
+  assert.match(status.textContent, /base.*下载失败.*SSLError/);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "重试");
+  sandbox.fetch = async () => { throw Object.assign(new Error("cancel"), { name: "AbortError" }); };
+  await click();
+  assert.match(status.textContent, /已停止/);
+  assert.equal(button.disabled, false);
+  assert.equal(picker.disabled, false);
+  page.listeners("#downloadAsrModel").change[0]();
+  assert.equal(status.textContent, "");
+  assert.equal(button.textContent, "下载");
+});
+
 // Run the editor against the real application state. Delay individual replies
 // explicitly so races are reproducible without a wall clock or a live service.
 function editorPage() {

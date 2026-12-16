@@ -1183,7 +1183,7 @@ async function handleTranscribeLocked(req, res, payload, job) {
 async function handleDownloadAsrModel(req, res) {
   const payload = await readJsonBody(req);
   const model = typeof payload.model === "string" ? payload.model.trim() : "";
-  const runtime = normalizeAsrRuntime(payload);
+  const taskId = getTaskId(req);
   if (!isCatalogWhisperModel(model)) {
     return sendJson(res, 400, { error: "Unsupported Whisper model." });
   }
@@ -1202,18 +1202,20 @@ async function handleDownloadAsrModel(req, res) {
   }
   modelDownloadsInFlight.set(model, true);
   try {
+    setTaskProgress(taskId, 0, "正在检查并准备识别依赖，首次使用可能需要几分钟。");
     const pythonPath = resolvePython();
     if (!pythonPath) {
       return sendJson(res, 500, { error: "Python was not found. Install Python or set PYTHON_PATH." });
     }
     await ensurePythonDependencies(pythonPath, ["huggingface_hub", "faster_whisper"], ["huggingface-hub", ...FASTER_WHISPER_PACKAGES], {
-      taskId: getTaskId(req),
+      taskId,
       label: "ASR environment",
       probeFn: probeFasterWhisperRuntime
     });
 
-    await runPython(pythonPath, buildWhisperDownloadArgs(model, runtime), {
-      taskId: getTaskId(req),
+    setTaskProgress(taskId, 0, "正在连接模型下载站点…");
+    await runPython(pythonPath, buildWhisperDownloadArgs(model, normalizeAsrRuntime(payload)), {
+      taskId,
       timeoutMs: getModelDownloadTimeoutMs(model),
       progressModel: model,
       progressTotalBytes: getModelApproxBytes(model),
@@ -8436,7 +8438,9 @@ function runPython(pythonPath, args, options = {}) {
           return;
         }
         const existingProgress = activeTaskProgress.get(options.taskId) || {};
-        const bytePercent = options.progressTotalBytes ? Math.min(99, Math.round((bytes / options.progressTotalBytes) * 100)) : 0;
+        // Once the downloader has read the file sizes, keep that total between its reports.
+        const totalBytes = existingProgress.totalBytes || options.progressTotalBytes;
+        const bytePercent = totalBytes ? Math.min(99, Math.round((bytes / totalBytes) * 100)) : 0;
         const percent = bytePercent || existingProgress.hfPercent || 0;
         stableTicks = bytes === lastLoggedBytes ? stableTicks + 1 : 0;
         const detail = formatModelDownloadDetail(options.progressModel, {
@@ -8444,11 +8448,12 @@ function runPython(pythonPath, args, options = {}) {
           bytes,
           speed,
           percent,
-          totalBytes: options.progressTotalBytes
+          totalBytes
         });
         activeTaskProgress.set(options.taskId, {
           ...existingProgress,
           bytes,
+          totalBytes,
           speed,
           percent,
           detail

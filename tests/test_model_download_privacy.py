@@ -31,9 +31,13 @@ class DownloadPrivacy(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.cache = stack.enter_context(tempfile.TemporaryDirectory())
-        stack.enter_context(mock.patch.dict(os.environ, {
+        test_env = {
             "HF_TOKEN": "synthetic-value", "HF_ENDPOINT": "https://mirror.invalid"
-        }, clear=True))
+        }
+        # Bundled OpenSSL needs SystemRoot on Windows when creating its first TLS context.
+        if os.name == "nt" and "SystemRoot" in os.environ:
+            test_env["SystemRoot"] = os.environ["SystemRoot"]
+        stack.enter_context(mock.patch.dict(os.environ, test_env, clear=True))
         stack.enter_context(mock.patch.object(socket, "socket", side_effect=AssertionError("No network")))
         self.output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.errors = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
@@ -121,3 +125,40 @@ class DownloadPrivacy(unittest.TestCase):
         self.assertTrue(all(req.get_header("Authorization") is None for req in seen))
         self.assertFalse(list(pathlib.Path(self.cache).glob("*.part")))
         self.assertIn("SHA-256", self.errors.getvalue())
+
+    def run_partial_download(self, read):
+        catalog = mock.Mock()
+        catalog.HfApi.return_value.model_info.return_value.siblings = [
+            mock.Mock(rfilename=name, size=6, lfs={"sha256": hashlib.sha256(b"abcdef").hexdigest()})
+            for name in whisper.REQUIRED_FILES
+        ]
+        root = pathlib.Path(self.cache)
+        for name in whisper.REQUIRED_FILES[1:]:
+            (root / name).write_bytes(b"abcdef")
+        (root / "model.bin.part").write_bytes(b"a")
+        args = ["test", "--local-dir", self.cache, "--model", "base"]
+        with mock.patch.dict(sys.modules, {"huggingface_hub": catalog}), mock.patch.object(
+            sys, "argv", args
+        ), mock.patch.object(whisper, "probe_repo_exists", return_value=True), mock.patch.object(
+            urllib.request, "urlopen", side_effect=read
+        ), mock.patch.object(whisper.time, "sleep"):
+            return whisper.main()
+
+    def test_partial_download_survives_more_than_three_short_responses(self):
+        offsets = []
+        def read(req, **kwargs):
+            offsets.append(req.get_header("Range"))
+            response = io.BytesIO(b"abcdef"[len(offsets):len(offsets) + 1])
+            response.status = 206
+            response.headers = {}
+            return response
+        self.assertEqual(self.run_partial_download(read), 0)
+        self.assertEqual(offsets, [f"bytes={n}-" for n in range(1, 6)])
+        self.assertEqual((pathlib.Path(self.cache) / "model.bin").read_bytes(), b"abcdef")
+
+    def test_consecutive_disconnects_stop_and_keep_the_partial_file(self):
+        read = mock.Mock(side_effect=ConnectionResetError())
+        self.assertEqual(self.run_partial_download(read), 46)
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual((pathlib.Path(self.cache) / "model.bin.part").read_bytes(), b"a")
+        self.assertIn("重试", self.errors.getvalue())
