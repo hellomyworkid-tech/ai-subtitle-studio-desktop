@@ -36,7 +36,7 @@ function loadPolling(fetchImpl) {
   const factory = new Function(
     "env",
     `const { window, fetch, taskLog, taskDetail, taskStatus, progressBar, xxlEngineStatus } = env;
-    let activeTaskId = "task-1", batchMode = false, xxlDownloadInProgress = false;
+    let activeTaskId = "task-1", batchMode = false, xxlDownloadInProgress = false, installingCuda = false, currentDownload = null;
     let taskLogPollTimer = null, taskLogPollFailures = 0, taskLogServerUnreachable = false, taskLogPollInFlight = false;
     ${timeoutConstant[0]}
     const text = { translating: "translating", transcribing: "transcribing" };

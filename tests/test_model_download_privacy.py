@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import socket
+import ssl
 import sys
 import tempfile
 import unittest
@@ -150,11 +151,60 @@ class DownloadPrivacy(unittest.TestCase):
             offsets.append(req.get_header("Range"))
             response = io.BytesIO(b"abcdef"[len(offsets):len(offsets) + 1])
             response.status = 206
-            response.headers = {}
+            start = len(offsets)
+            response.headers = {"Content-Range": f"bytes {start}-{start}/6"}
             return response
         self.assertEqual(self.run_partial_download(read), 0)
         self.assertEqual(offsets, [f"bytes={n}-" for n in range(1, 6)])
         self.assertEqual((pathlib.Path(self.cache) / "model.bin").read_bytes(), b"abcdef")
+        self.assertEqual(json.loads(self.output.getvalue())["retryCount"], 4)
+
+    def test_recoverable_tls_disconnects_resume_and_do_not_flood_the_log(self):
+        offsets = []
+        class BrokenStream(io.BytesIO):
+            def read(self, count):
+                data = super().read(count)
+                if not data:
+                    raise ssl.SSLError(1, "record layer failure (synthetic-value)")
+                return data
+
+        def read(req, **kwargs):
+            offset = int(req.get_header("Range")[6:-1])
+            offsets.append(offset)
+            response = BrokenStream(b"abcdef"[offset:offset+1]) if offset < 4 else io.BytesIO(b"ef")
+            response.status = 206
+            response.headers = {"Content-Range": f"bytes {offset}-5/6"}
+            return response
+        self.assertEqual(self.run_partial_download(read), 0)
+        self.assertEqual(offsets, [1, 2, 3, 4])
+        self.assertEqual((pathlib.Path(self.cache) / "model.bin").read_bytes(), b"abcdef")
+        self.assertEqual(json.loads(self.output.getvalue())["retryCount"], 3)
+        self.assertEqual(self.errors.getvalue().count("自动续传"), 1)
+        self.assertIn("TLS", self.errors.getvalue())
+        self.assertNotIn("synthetic-value", self.errors.getvalue())
+
+    def test_mismatched_resume_offset_is_not_appended(self):
+        response = io.BytesIO(b"abcde")
+        response.status = 206
+        response.headers = {"Content-Range": "bytes 0-4/6"}
+        self.assertEqual(self.run_partial_download(lambda *a, **kw: response), 46)
+        self.assertIn("续传位置", self.errors.getvalue())
+        self.assertEqual((pathlib.Path(self.cache) / "model.bin.part").read_bytes(), b"a")
+
+    def test_certificate_failure_is_not_retried_as_a_transient_outage(self):
+        read = mock.Mock(side_effect=urllib.error.URLError(ssl.SSLCertVerificationError("synthetic-value")))
+        self.assertEqual(self.run_partial_download(read), 46)
+        self.assertEqual(read.call_count, 1)
+        self.assertIn("证书验证失败", self.errors.getvalue())
+        self.assertNotIn("synthetic-value", self.errors.getvalue())
+
+    def test_config_files_are_checked_against_their_git_blob_ids(self):
+        file = pathlib.Path(self.cache) / "config.json"
+        info = mock.Mock(lfs=None, blob_id=hashlib.sha1(b"blob 3\0abc").hexdigest())
+        file.write_bytes(b"abc")
+        self.assertTrue(whisper.matches_file_hash(file, info))
+        file.write_bytes(b"bad")
+        self.assertFalse(whisper.matches_file_hash(file, info))
 
     def test_consecutive_disconnects_stop_and_keep_the_partial_file(self):
         read = mock.Mock(side_effect=ConnectionResetError())

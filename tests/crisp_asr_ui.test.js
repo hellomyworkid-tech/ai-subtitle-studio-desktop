@@ -16,7 +16,9 @@ test("the ASR settings offer Cohere Transcribe 2.0 with a model list and downloa
   }
   const app = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
   assert.match(app, /fetch\("\/api\/crisp-asr\/status"/);
-  assert.match(app, /fetch\("\/api\/crisp-asr\/download"/);
+  assert.match(app, /url: "\/api\/crisp-asr\/download", payload: \{ modelId: model\.id \}/);
+  assert.match(html, /class="primary-button"[^>]+id="downloadCohereAsrButton"/);
+  assert.match(html, /class="secondary-button danger-soft hidden"[^>]+id="cohereStopButton"/);
   assert.match(app, /fetch\("\/api\/crisp-asr\/delete"/);
   assert.match(app, /result\.errorKind === "crisp-asr-missing"/);
   assert.match(app, /cohereModel:\s*getSelectedCohereAsrModelId\(\)/);

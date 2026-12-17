@@ -16,7 +16,9 @@
 
 **开发版 0.1.0**　[源码许可](LICENSE) · [构建说明](#构建桌面应用) · [数据与隐私](PRIVACY.md) · [第三方声明](NOTICE.md)
 
-本仓库提供可自行构建的源码。当前版本用于测试，尚未发布正式安装包。
+**[下载 Windows x64 测试版及 SHA-256 校验文件](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.1)** · 0.1.0 Beta 1
+
+安装包未签名。覆盖安装前，请先退出程序，备份安装目录下的 `data` 文件夹，以保留模型、下载进度和任务数据。
 
 ## 字幕工作流
 

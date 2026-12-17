@@ -14,7 +14,9 @@ test("the settings page offers the local provider with a model list and download
     assert.match(html, new RegExp(`id="${id}"`));
   }
   const app = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
-  assert.match(app, /fetch\("\/api\/local-llm\/download"/);
+  assert.match(app, /url: "\/api\/local-llm\/download", payload: \{ modelId: model\.id \}/);
+  assert.match(html, /class="primary-button"[^>]+id="downloadLocalLlmButton"/);
+  assert.match(html, /class="secondary-button danger-soft hidden"[^>]+id="localLlmStopButton"/);
   assert.match(app, /model: isLocalModelProvider\(provider\) \? getSelectedLocalLlmModelId\(\)/);
   assert.doesNotMatch(app, /11434/, "no leftover Ollama default");
 });

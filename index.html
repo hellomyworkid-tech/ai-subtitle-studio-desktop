@@ -74,6 +74,16 @@
             </svg>
             <span>设置</span>
           </button>
+          <button class="settings-top-button environment-button" type="button" id="envHealthButton" data-tone="checking" title="正在检测运行环境" aria-controls="settingsPanel">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9.5"></circle>
+              <path data-symbol="checking" d="M12 6.5V12l3 2"></path>
+              <path data-symbol="ready" d="m7.5 12 3 3 6-6"></path>
+              <path data-symbol="warning" d="M12 7.5V13M12 16.5h.01"></path>
+              <path data-symbol="error" d="m9 9 6 6m0-6-6 6"></path>
+            </svg>
+            <span>环境</span>
+          </button>
         </div>
       </header>
 
@@ -137,9 +147,6 @@
                 <polyline points="4 17 10 11 4 5"></polyline>
                 <line x1="12" y1="19" x2="20" y2="19"></line>
               </svg>
-            </button>
-            <button class="rail-health-btn" type="button" id="envHealthButton" title="运行环境状态（点击查看详情）">
-              <span class="status-dot" id="railHealthDot"></span>
             </button>
           </div>
         </aside>
@@ -238,7 +245,11 @@
                 </dl>
               </div>
 
-              <!-- setupStageWorkbench() inserts .side-settings-panel right before #nextButton -->
+              <!-- Keep the current step's requirement visible outside the scrolling settings. -->
+              <div id="stepEnvironment" class="environment-hint hidden" role="status">
+                <span id="stepEnvironmentMessage"></span>
+                <button type="button" id="stepEnvironmentAction"></button>
+              </div>
               <button class="next-button" type="button" id="nextButton" disabled>进入音频提取</button>
               <button class="secondary-button side-action-button hidden" type="button" id="retranslateButton">重新翻译</button>
               <button class="secondary-button side-action-button hidden" type="button" id="openExportFolderButton">打开导出文件夹</button>
@@ -291,6 +302,7 @@
               </div>
 
               <div class="panel-actions">
+                <button class="primary-button task-control-button hidden" type="button" id="taskDownloadButton">暂停</button>
                 <button class="secondary-button danger-soft task-control-button hidden" type="button" id="taskStopButton">停止</button>
                 <button class="primary-button task-control-button hidden" type="button" id="taskResumeButton">继续</button>
                 <button class="secondary-button task-control-button hidden" type="button" id="taskRestartButton">重新开始</button>
@@ -417,64 +429,84 @@
                     <h3>识别引擎与说话人分离</h3>
                   </div>
                   <div class="settings-grid drawer-grid">
-                    <label class="whisper-asr-field">
-                      <span>Whisper Model</span>
-                      <select id="asrModel"></select>
-                    </label>
-                    <div class="settings-button-row whisper-asr-field">
-                      <button class="secondary-button danger-soft" type="button" id="deleteAsrModelButton">删除当前模型</button>
+                    <div class="asr-engine-row">
+                      <label>
+                        <span>识别引擎</span>
+                        <select id="asrChineseEngine">
+                          <option value="whisper">Whisper（多语言）</option>
+                          <option value="cohere">Cohere Transcribe 2.0</option>
+                          <option value="funasr">FunASR（中文）</option>
+                        </select>
+                      </label>
+                      <label>
+                        <span>源语言</span>
+                        <select id="asrLanguage">
+                          <option value="auto">自动检测</option>
+                          <option value="zh">中文</option>
+                          <option value="en">英语</option>
+                          <option value="ja">日语</option>
+                          <option value="ko">韩语</option>
+                        </select>
+                      </label>
                     </div>
-                    <label>
-                      <span>源语言</span>
-                      <select id="asrLanguage">
-                        <option value="auto">自动检测</option>
-                        <option value="zh">中文</option>
-                        <option value="en">英语</option>
-                        <option value="ja">日语</option>
-                        <option value="ko">韩语</option>
-                      </select>
-                    </label>
-                    <label>
-                      <span>识别引擎</span>
-                      <select id="asrChineseEngine">
-                        <option value="whisper">Whisper（全语言，默认）</option>
-                        <option value="cohere">Cohere Transcribe 2.0（14语高速，零PyTorch）</option>
-                        <option value="funasr">FunASR Paraformer（仅中文，更准）</option>
-                      </select>
-                      <small id="asrChineseEngineHint" class="setting-inline-hint warning" hidden>⚠ 仅适用于纯中文素材：中英混说（台词夹英文）会识别出错，请改用 Whisper；日/英/韩素材会自动改用 Whisper。首次使用需下载约 1GB 模型。</small>
-                    </label>
-                    <label class="cohere-asr-field hidden">
-                      <span>Cohere 语音模型</span>
-                      <select id="cohereAsrModel"></select>
-                    </label>
+                    <small id="asrChineseEngineHint" class="setting-inline-hint warning" role="status" hidden></small>
+                    <div class="asr-model-panel whisper-asr-field">
+                      <div class="asr-model-row">
+                        <label>
+                          <span>Whisper 模型</span>
+                          <select id="asrModel" aria-describedby="asrModelStatus" disabled>
+                            <option value="">正在检查本机模型…</option>
+                          </select>
+                        </label>
+                        <div class="asr-model-actions">
+                          <button class="secondary-button" type="button" id="refreshAsrModelsButton">刷新</button>
+                          <button class="primary-button" type="button" id="downloadAsrButton" aria-describedby="whisperDownloadStatus" disabled>下载</button>
+                          <button class="secondary-button danger-soft hidden" type="button" id="whisperStopButton">停止</button>
+                          <button class="secondary-button danger-soft" type="button" id="deleteAsrModelButton" hidden disabled>删除模型</button>
+                        </div>
+                      </div>
+                      <p class="settings-note" id="asrModelStatus" role="status"></p>
+                      <p class="settings-note" id="whisperDownloadStatus" role="status" aria-live="polite"></p>
+                      <div class="asr-runtime-row" id="xxlEngineAction" hidden>
+                        <span class="settings-note" id="xxlEngineStatus">正在检查 XXL 引擎</span>
+                        <div class="asr-model-actions">
+                          <button class="primary-button" type="button" id="downloadXxlEngineButton">下载 XXL 引擎</button>
+                          <button class="secondary-button danger-soft hidden" type="button" id="xxlStopButton">停止</button>
+                        </div>
+                      </div>
+                      <small id="xxlEngineMissingHint" class="setting-inline-hint" hidden>首次使用 Whisper 还需下载约 1.4 GB 的 XXL 引擎。</small>
+                    </div>
+                    <div class="asr-model-panel funasr-asr-field hidden">
+                      <div class="asr-fixed-model">
+                        <span>FunASR 模型</span>
+                        <strong>Paraformer-zh</strong>
+                      </div>
+                      <p class="settings-note">首次识别时自动下载中文识别、语音检测和标点模型，约 1 GB。中英混说建议用 Whisper。</p>
+                      <p class="settings-note" id="funAsrAutoHint">自动检测到非中文时会改用 Whisper，届时需要本地 Whisper 模型。</p>
+                    </div>
+                    <div class="asr-model-panel cohere-asr-field hidden">
+                      <div class="asr-model-row">
+                        <label>
+                          <span>Cohere 模型</span>
+                          <select id="cohereAsrModel" aria-describedby="cohereAsrStatus" disabled>
+                            <option value="">正在检查本机模型…</option>
+                          </select>
+                        </label>
+                        <div class="asr-model-actions">
+                          <button class="secondary-button" type="button" id="refreshCohereAsrButton">刷新</button>
+                          <button class="primary-button" type="button" id="downloadCohereAsrButton" disabled>下载模型</button>
+                          <button class="secondary-button danger-soft hidden" type="button" id="cohereStopButton">停止</button>
+                          <button class="secondary-button danger-soft" type="button" id="deleteCohereAsrButton" hidden disabled>删除模型</button>
+                        </div>
+                      </div>
+                      <p class="settings-note" id="cohereAsrStatus" role="status"></p>
+                    </div>
                     <label class="settings-check-option cohere-asr-field hidden">
                       <input id="cohereRetryWindows" type="checkbox" aria-describedby="cohereRetryHint" />
                       <span>重试异常片段（实验）</span>
                     </label>
-                    <small id="cohereRetryHint" class="setting-inline-hint cohere-asr-field hidden">将文字过少或反复重复的片段分成两段再识别一次。会增加耗时，建议复听新字幕。</small>
-                    <div class="settings-button-row cohere-asr-field hidden">
-                      <button class="secondary-button" type="button" id="downloadCohereAsrButton">下载模型</button>
-                      <button class="secondary-button" type="button" id="deleteCohereAsrButton">删除</button>
-                    </div>
-                    <p class="settings-note cohere-asr-field hidden" id="cohereAsrStatus">Cohere 语音模型：正在检查</p>
-                    <small class="setting-inline-hint cohere-asr-field hidden">支持中/英/日/韩/法/德/西等 14 种语言（支持自动检测），Apple Silicon / Vulkan GPU 极速识别，无需 Python；其余语种自动改用 Whisper。不支持专有名词热词偏置。</small>
-                    <label class="whisper-asr-field">
-                      <span>下载模型</span>
-                      <select id="downloadAsrModel">
-                        <option value="tiny">tiny</option>
-                        <option value="base">base</option>
-                        <option value="small">small</option>
-                        <option value="medium">medium</option>
-                        <option value="large-v2">large-v2</option>
-                        <option value="large-v3">large-v3</option>
-                      </select>
-                    </label>
-                    <div class="settings-button-row whisper-asr-field">
-                      <button class="secondary-button" type="button" id="refreshAsrModelsButton">刷新</button>
-                      <button class="primary-button" type="button" id="downloadAsrButton" aria-describedby="whisperDownloadStatus">下载</button>
-                      <span class="settings-note" id="whisperDownloadStatus" role="status" aria-live="polite"></span>
-                    </div>
-                    <label>
+                    <small id="cohereRetryHint" class="setting-inline-hint cohere-asr-field hidden">遇到文字过少或重复的片段，分段重试一次。开启后会增加耗时。</small>
+                    <label id="asrDeviceField">
                       <span>运行设备</span>
                       <select id="asrDevice">
                         <option value="auto">自动</option>
@@ -585,13 +617,7 @@
                       <button class="secondary-button" type="button" id="installDenoiseButton">安装 MDX-Net</button>
                       <span class="settings-note inline-status" id="denoiseStatus">MDX-Net 状态：未检测</span>
                     </div>
-                    <div class="settings-button-row" id="xxlEngineAction">
-                      <button class="secondary-button" type="button" id="downloadXxlEngineButton">下载 XXL 引擎</button>
-                      <span class="settings-note inline-status" id="xxlEngineStatus">XXL 引擎：未检测</span>
-                    </div>
-                    <small id="xxlEngineMissingHint" class="setting-inline-hint warning" hidden>⚠ Whisper 识别需要 XXL 引擎（约 1.4GB），未安装时无法开始识别。</small>
                   </div>
-                  <p class="settings-note" id="asrModelStatus">正在检查本机模型</p>
                 </div>
               </div>
 
@@ -619,8 +645,9 @@
                       <select id="localLlmModel"></select>
                     </label>
                     <div class="settings-button-row local-llm-field hidden">
-                      <button class="secondary-button" type="button" id="downloadLocalLlmButton">下载模型</button>
-                      <button class="secondary-button" type="button" id="deleteLocalLlmButton">删除</button>
+                      <button class="primary-button" type="button" id="downloadLocalLlmButton">下载模型</button>
+                      <button class="secondary-button danger-soft hidden" type="button" id="localLlmStopButton">停止</button>
+                      <button class="secondary-button danger-soft" type="button" id="deleteLocalLlmButton">删除</button>
                     </div>
                     <p class="settings-note local-llm-field hidden" id="localLlmStatus">本地模型：正在检查</p>
                     <small class="setting-inline-hint local-llm-field hidden">本地模型在本机运行，字幕内容不会上传。它只负责翻译，不做「识别文本校正」。切换到本地会保留已保存的云端配置。</small>
@@ -750,22 +777,29 @@
                     <p class="eyebrow">系统状态</p>
                     <h3>运行环境概览</h3>
                   </div>
-                  <div class="runtime-card">
+                  <div class="runtime-card checking">
                     <span class="status-dot"></span>
                     <div class="runtime-card-body">
                       <strong>本地服务与硬件加速</strong>
+                      <p class="settings-note" id="runtimeSummary" role="status">正在检测运行环境</p>
                       <div class="runtime-status-grid">
-                        <span>FFmpeg: <b id="runtimeStatus">检测中</b></span>
+                        <span><b id="runtimeStatus">正在检测 FFmpeg</b></span>
                         <span>GPU: <b id="headerGpuStatus">检测中</b></span>
                         <span>CUDA: <b id="headerCudaStatus">检测中</b></span>
                       </div>
                       <div class="runtime-actions">
                         <button type="button" id="checkFfmpegButton">检测 FFmpeg</button>
-                        <button type="button" id="installFfmpegButton">安装 FFmpeg</button>
+                        <button class="primary-button" type="button" id="installFfmpegButton">安装 FFmpeg</button>
+                        <button class="secondary-button danger-soft hidden" type="button" id="headerFfmpegStopButton">停止</button>
                         <button type="button" id="headerCheckCudaButton">检测 CUDA</button>
-                        <button type="button" id="headerInstallCudaButton">安装 CUDA</button>
+                        <button class="primary-button" type="button" id="headerInstallCudaButton">安装 CUDA</button>
+                        <button class="secondary-button danger-soft hidden" type="button" id="headerCudaStopButton">停止</button>
                       </div>
                     </div>
+                  </div>
+                  <div class="environment-hint hidden" id="runtimeAsrHint">
+                    <span id="runtimeAsrMessage"></span>
+                    <button type="button" id="runtimeAsrAction">识别设置</button>
                   </div>
                 </div>
                 <div class="settings-block">
@@ -773,10 +807,20 @@
                     <p class="eyebrow">CUDA</p>
                     <h3>NVIDIA CUDA</h3>
                   </div>
-                  <div class="settings-inline-actions">
+                  <div class="settings-inline-actions cuda-install-card">
                     <p class="settings-note" id="cudaStatus">正在检查 CUDA 环境</p>
                     <button class="secondary-button" type="button" id="checkCudaButton">检查 CUDA</button>
-                    <button class="secondary-button danger-soft" type="button" id="installCudaButton">安装 CUDA</button>
+                    <button class="primary-button" type="button" id="installCudaButton">安装 CUDA</button>
+                    <button class="secondary-button danger-soft hidden" type="button" id="cudaStopButton">停止</button>
+                    <div id="cudaTransfer" class="cuda-transfer hidden">
+                      <div class="cuda-transfer-line">
+                        <strong id="cudaTransferTitle">准备下载</strong>
+                        <span id="cudaTransferPercent"></span>
+                      </div>
+                      <progress id="cudaTransferBar" max="100" value="0" aria-label="CUDA 总下载进度"></progress>
+                      <div id="cudaTransferInfo" class="cuda-transfer-info"></div>
+                      <div id="cudaTransferNote" role="status"></div>
+                    </div>
                   </div>
                 </div>
                 <div class="settings-block">
@@ -787,7 +831,8 @@
                   <div class="settings-inline-actions">
                     <p class="settings-note" id="settingsFfmpegStatus">检测中</p>
                     <button class="secondary-button" type="button" id="settingsCheckFfmpegButton">检测 FFmpeg</button>
-                    <button class="secondary-button danger-soft" type="button" id="settingsInstallFfmpegButton">安装 FFmpeg</button>
+                    <button class="primary-button" type="button" id="settingsInstallFfmpegButton">安装 FFmpeg</button>
+                    <button class="secondary-button danger-soft hidden" type="button" id="ffmpegStopButton">停止</button>
                   </div>
                 </div>
                 <section class="settings-block software-notices" aria-labelledby="softwareNoticesTitle">

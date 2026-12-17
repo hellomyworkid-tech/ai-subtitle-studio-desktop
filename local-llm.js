@@ -9,8 +9,7 @@ const { childEnvironment } = require("./electron/privacy");
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const http = require("node:http");
-const https = require("node:https");
+const { sha256File, downloadVerifiedFile, renameWithRetry } = require("./electron/resumable-download");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
@@ -95,8 +94,6 @@ const LOCAL_LLM_MODELS = [
 const DEFAULT_IDLE_MS = 10 * 60 * 1000;
 const SERVER_START_TIMEOUT_MS = 3 * 60 * 1000;
 const DEFAULT_PARALLEL = 4;
-const DOWNLOAD_RESPONSE_TIMEOUT_MS = 20 * 1000;
-const DOWNLOAD_IDLE_TIMEOUT_MS = 60 * 1000;
 const GITHUB_MIRROR_PREFIXES = ["", "https://ghproxy.net/", "https://gh-proxy.com/"];
 
 function platformKey(platform = process.platform, arch = process.arch) {
@@ -233,163 +230,6 @@ function modelDownloadUrls(model, env = process.env) {
 function runtimeDownloadUrls(asset) {
   const url = `https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_BUILD}/${asset.file}`;
   return GITHUB_MIRROR_PREFIXES.map((prefix) => `${prefix}${url}`);
-}
-
-function sha256File(file) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash("sha256");
-    fs.createReadStream(file)
-      .on("data", (chunk) => hash.update(chunk))
-      .on("error", reject)
-      .on("end", () => resolve(hash.digest("hex")));
-  });
-}
-
-// One ranged GET into `partPath`, following redirects (Hugging Face and
-// ModelScope both redirect to a CDN). Resolves when the response ends;
-// rejects on network errors, HTTP errors and stalls.
-function fetchIntoPart(url, partPath, { onStart, onData, isCancelled, redirectsLeft = 6 } = {}) {
-  return new Promise((resolve, reject) => {
-    const start = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-    const client = url.startsWith("http://") ? http : https;
-    const request = client.get(url, {
-      headers: {
-        "User-Agent": "ai-subtitle-studio",
-        ...(start > 0 ? { Range: `bytes=${start}-` } : {})
-      }
-    }, (response) => {
-      const status = response.statusCode || 0;
-      if (status >= 300 && status < 400 && response.headers.location) {
-        response.resume();
-        if (redirectsLeft <= 0) {
-          reject(new Error("Too many redirects."));
-          return;
-        }
-        const next = new URL(response.headers.location, url).toString();
-        fetchIntoPart(next, partPath, { onStart, onData, isCancelled, redirectsLeft: redirectsLeft - 1 }).then(resolve, reject);
-        return;
-      }
-      if (status === 416) {
-        // The part file already holds every byte.
-        response.resume();
-        resolve();
-        return;
-      }
-      if (status !== 200 && status !== 206) {
-        response.resume();
-        reject(new Error(`HTTP ${status}`));
-        return;
-      }
-      // A 200 to a ranged request means the server ignored the range: start over.
-      const append = status === 206 && start > 0;
-      const out = fs.createWriteStream(partPath, { flags: append ? "a" : "w" });
-      onStart?.(append ? start : 0);
-      let idleTimer = null;
-      const armIdle = () => {
-        clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => request.destroy(new Error("Download stalled.")), DOWNLOAD_IDLE_TIMEOUT_MS);
-      };
-      armIdle();
-      response.on("data", (chunk) => {
-        if (isCancelled && isCancelled()) {
-          clearTimeout(idleTimer);
-          request.destroy(new Error("Download cancelled."));
-          return;
-        }
-        armIdle();
-        onData?.(chunk.length);
-      });
-      response.on("error", (error) => {
-        clearTimeout(idleTimer);
-        out.end(() => reject(error));
-      });
-      response.pipe(out);
-      out.on("finish", () => {
-        clearTimeout(idleTimer);
-        resolve();
-      });
-      out.on("error", (error) => {
-        clearTimeout(idleTimer);
-        reject(error);
-      });
-    });
-    request.setTimeout(DOWNLOAD_RESPONSE_TIMEOUT_MS, () => request.destroy(new Error("No response from the download server.")));
-    request.on("error", reject);
-  });
-}
-
-// Downloads `bytes` bytes to `destPath` from the first source that works,
-// resuming from `<dest>.part` (also across sources: the file is the same
-// everywhere, pinned by SHA-256), then verifies size and hash before the
-// rename. A wrong hash deletes the part file so the next try starts clean.
-async function downloadVerifiedFile({ urls, destPath, bytes, sha256, onProgress, isCancelled, fetchPart = fetchIntoPart, log }) {
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const partPath = `${destPath}.part`;
-  let received = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-  const errors = [];
-  for (let round = 0; round < 2 && received < bytes; round += 1) {
-    for (const url of urls) {
-      if (received >= bytes) {
-        break;
-      }
-      if (isCancelled && isCancelled()) {
-        throw new Error("Download cancelled.");
-      }
-      try {
-        await fetchPart(url, partPath, {
-          isCancelled,
-          onStart: (offset) => {
-            received = offset;
-          },
-          onData: (length) => {
-            received += length;
-            onProgress?.(received, bytes);
-          }
-        });
-        received = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-      } catch (error) {
-        if (isCancelled && isCancelled()) {
-          throw new Error("Download cancelled.");
-        }
-        received = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-        errors.push(`${new URL(url).host}: ${error.message}`);
-        log?.(`下载源 ${new URL(url).host} 失败（${error.message}），已下载 ${formatGb(received)}，换下一个源继续。`);
-      }
-    }
-  }
-  if (received !== bytes) {
-    throw new Error(`下载未完成（${formatGb(received)} / ${formatGb(bytes)}）：${errors.slice(-3).join("；") || "大小不符"}`);
-  }
-  log?.("下载完成，正在校验文件……");
-  const digest = await sha256File(partPath);
-  if (digest !== sha256) {
-    fs.rmSync(partPath, { force: true });
-    throw new Error("文件校验失败（SHA-256 不符），已删除，请重新下载。");
-  }
-  await renameWithRetry(partPath, destPath);
-  return destPath;
-}
-
-// On Windows, Defender or an indexer can briefly hold a handle on a freshly
-// written GGUF or extracted llama-server.exe, throwing EPERM/EACCES/EBUSY on
-// rename. Retry briefly before failing an otherwise finished multi-GB download.
-async function renameWithRetry(from, to, { renameSync = fs.renameSync, retries = 6, delayMs = 150 } = {}) {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      renameSync(from, to);
-      return;
-    } catch (error) {
-      const transient = error && (error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY");
-      if (!transient || attempt >= retries) {
-        throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, delayMs * attempt));
-    }
-  }
-}
-
-function formatGb(bytes) {
-  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
 }
 
 function extractTarGz(archive, destDir) {

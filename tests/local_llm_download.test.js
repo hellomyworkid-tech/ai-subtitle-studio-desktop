@@ -27,7 +27,7 @@ function startFileServer({ honorRange = true } = {}) {
     ranges.push(match ? Number(match[1]) : null);
     if (match && honorRange) {
       const start = Number(match[1]);
-      res.writeHead(206, { "Content-Length": PAYLOAD.length - start });
+      res.writeHead(206, { "Content-Length": PAYLOAD.length - start, "Content-Range": `bytes ${start}-${PAYLOAD.length - 1}/${PAYLOAD.length}` });
       res.end(PAYLOAD.subarray(start));
       return;
     }

@@ -109,7 +109,7 @@ button {
   cursor: pointer;
 }
 
-button:disabled {
+button:disabled, button[inert] {
   cursor: not-allowed;
   opacity: 0.48;
 }
@@ -690,31 +690,91 @@ html[data-theme="light"] #themeToggleButton .icon-moon {
   border-color: var(--st-accent-border);
 }
 
-.rail-health-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  border: 1px solid var(--st-border);
-  background: var(--st-elevated);
-  display: inline-flex;
+.environment-button[data-tone="ready"] {
+  --env-color: var(--st-success);
+  --env-bg: var(--st-success-soft);
+}
+
+html[data-theme="light"] .environment-button[data-tone="ready"] {
+  --env-color: #04734f;
+}
+
+.environment-button[data-tone="warning"], .environment-hint {
+  --env-color: var(--st-warning);
+  --env-bg: var(--st-warning-soft);
+}
+
+.environment-button[data-tone="error"], .environment-hint[data-tone="error"] {
+  --env-color: var(--st-danger);
+  --env-bg: var(--st-danger-soft);
+}
+
+.environment-button[data-tone="checking"] {
+  --env-color: var(--st-info);
+  --env-bg: var(--st-info-soft);
+}
+
+.environment-button, .environment-hint {
+  color: var(--env-color);
+  background: var(--env-bg);
+  border: 1px solid color-mix(in srgb, var(--env-color) 35%, transparent);
+}
+
+.environment-button {
+  height: 28px;
+  font-weight: 600;
+}
+
+.environment-button:hover {
+  background: color-mix(in srgb, var(--env-color) 21%, var(--st-surface));
+  color: var(--env-color);
+  border-color: currentColor;
+}
+
+.environment-button path { display: none; }
+.environment-button[data-tone="checking"] [data-symbol="checking"],
+.environment-button[data-tone="ready"] [data-symbol="ready"],
+.environment-button[data-tone="warning"] [data-symbol="warning"],
+.environment-button[data-tone="error"] [data-symbol="error"] {
+  display: inline;
+}
+
+.environment-hint {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  transition: border-color 120ms ease, background 120ms ease;
+  gap: 8px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
-.rail-health-btn:hover {
-  border-color: var(--st-border-strong);
-  background: var(--st-hover);
+.environment-hint span {
+  flex: 1;
+  color: var(--st-ink);
 }
 
-.rail-health-btn.warning .status-dot {
-  background: var(--st-warning);
-  box-shadow: 0 0 0 3px var(--st-warning-soft);
+.environment-hint button {
+  flex-shrink: 0;
+  border: 0;
+  padding: 4px 0;
+  background: transparent;
+  color: inherit;
+  font-weight: 600;
 }
 
-.rail-health-btn.error .status-dot {
-  background: var(--st-danger);
-  box-shadow: 0 0 0 3px var(--st-danger-soft);
+.environment-hint button:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.inspect-panel:not(.settings-mode) #stepEnvironment {
+  margin-top: auto;
+}
+
+#stepEnvironment:not(.hidden) + .next-button {
+  margin-top: 0;
 }
 
 /* ==========================================================================
@@ -1471,6 +1531,7 @@ a.result-item:hover {
   width: 356px;
   flex: 0 0 356px;
   min-height: 0;
+  container: inspector / size;
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -1737,6 +1798,23 @@ a.result-item:hover {
 
 .inspect-panel.settings-mode .meta-list dt {
   display: none;
+}
+
+/* Keep the step warning and action visible even with an expanded log dock. */
+@container inspector (max-height: 510px) {
+  .inspect-panel:has(#stepEnvironment:not(.hidden)) .cinema-stage {
+    height: 88px;
+    aspect-ratio: auto;
+  }
+  .inspect-panel:has(#stepEnvironment:not(.hidden)) .meta-list {
+    display: none;
+  }
+}
+
+@container inspector (max-height: 395px) {
+  .inspect-panel:has(#stepEnvironment:not(.hidden)) .studio-preview-card {
+    display: none;
+  }
 }
 
 /* Embedded Side Settings Panel inside Inspector */
@@ -2339,6 +2417,11 @@ a.result-item:hover {
   background: var(--st-danger);
 }
 
+.runtime-card.checking .status-dot, .footer-dot.checking {
+  background: var(--st-info);
+  box-shadow: 0 0 0 3px var(--st-info-soft);
+}
+
 .footer-sep {
   opacity: 0.45;
 }
@@ -2453,15 +2536,105 @@ a.result-item:hover {
   min-width: 0;
 }
 
-#whisperDownloadStatus {
+.asr-engine-row,
+.asr-model-panel {
+  display: grid;
+  grid-column: 1 / -1;
+  min-width: 0;
+  gap: 9px 10px;
+}
+
+.asr-engine-row {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.asr-model-panel {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 11px 12px;
+  border: 1px solid var(--st-border-strong);
+  border-radius: 9px;
+  background: var(--st-elevated);
+}
+
+.asr-model-row, .asr-model-actions, .asr-runtime-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.asr-model-row {
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.asr-model-row label {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.asr-engine-row label {
+  min-width: 0;
+}
+
+.asr-model-row button {
+  min-height: 32px;
+  flex-shrink: 0;
+}
+
+.asr-model-actions {
+  flex-wrap: wrap;
+}
+
+.asr-runtime-row .settings-note {
+  flex: 1 1 200px;
+}
+
+.asr-runtime-row {
+  border-top: 1px solid var(--st-border-strong);
+  padding-top: 9px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.settings-button-row button[hidden],
+.asr-model-panel [hidden],
+.asr-model-panel .settings-note:empty {
+  display: none;
+}
+
+.asr-fixed-model {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--st-ink-sub);
+}
+
+.asr-fixed-model strong {
+  color: var(--st-ink);
+  font-size: 13px;
+}
+
+.side-settings-scroll .asr-engine-row {
+  grid-template-columns: minmax(0, 1fr) 100px;
+  gap: 7px;
+}
+
+.side-settings-scroll .asr-model-panel {
+  padding: 9px;
+}
+
+.side-settings-scroll .asr-model-row label {
   flex-basis: 100%;
+}
+
+.asr-model-panel .settings-note, .asr-model-panel .setting-inline-hint {
   overflow-wrap: anywhere;
   color: var(--st-ink-sub);
 }
 
-#whisperDownloadStatus:empty { display: none; }
 #whisperDownloadStatus.ok { color: var(--st-success); }
-#whisperDownloadStatus.error { color: var(--st-danger); }
+#whisperDownloadStatus.error, #cohereAsrStatus.error { color: var(--st-danger); }
 
 .setting-inline-hint {
   display: block;
@@ -2599,7 +2772,7 @@ a.result-item:hover {
   gap: 6px;
 }
 
-.runtime-actions button {
+.runtime-actions button:not(.primary-button):not(.danger-soft) {
   padding: 5px 10px;
   border-radius: 6px;
   border: 1px solid var(--st-border);
@@ -2608,10 +2781,15 @@ a.result-item:hover {
   font-size: 11.5px;
 }
 
-.runtime-actions button:hover:not(:disabled) {
+.runtime-actions button:not(.primary-button):not(.danger-soft):hover:not(:disabled) {
   background: var(--st-hover);
   color: var(--st-ink);
   border-color: var(--st-border-strong);
+}
+
+.runtime-actions .primary-button, .runtime-actions .danger-soft {
+  padding: 5px 10px;
+  font-size: 11.5px;
 }
 
 .settings-inline-actions {
@@ -2629,6 +2807,50 @@ a.result-item:hover {
   flex: 1;
   min-width: 180px;
 }
+
+.cuda-install-card button {
+  min-height: 30px;
+}
+
+.cuda-transfer {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 7px;
+  border-top: 1px solid var(--st-border-strong);
+  padding-top: 10px;
+  font-size: 12px;
+  color: var(--st-ink-sub);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.cuda-transfer-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--st-ink);
+}
+
+#cudaTransferPercent {
+  color: var(--st-accent);
+  font-weight: 600;
+}
+
+#cudaTransferBar {
+  width: 100%;
+  height: 7px;
+  border: 0;
+  border-radius: 99px;
+  overflow: hidden;
+  appearance: none;
+}
+
+#cudaTransferBar::-webkit-progress-bar { background: var(--st-canvas); }
+#cudaTransferBar::-webkit-progress-value { background: var(--st-accent); }
+.cuda-transfer[data-phase="failed"] #cudaTransferNote { color: var(--st-danger); }
+.cuda-transfer[data-phase="retry"] #cudaTransferNote { color: var(--st-warning); }
+.cuda-transfer[data-phase="done"] #cudaTransferNote { color: var(--st-success); }
+.cuda-transfer-info:empty, #cudaTransferNote:empty { display: none; }
 
 /* ==========================================================================
    Settings Slide-over Drawer

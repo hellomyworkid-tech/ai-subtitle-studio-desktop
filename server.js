@@ -3,11 +3,12 @@ const crypto = require("node:crypto");
 const { childEnvironment, redactDiagnostic } = require("./electron/privacy");
 const fs = require("node:fs");
 const http = require("node:http");
-const https = require("node:https");
+const { downloadVerifiedFile } = require("./electron/resumable-download");
 const os = require("node:os");
 const path = require("node:path");
 const localLlm = require("./local-llm.js");
 const crispAsr = require("./crisp-asr.js");
+const cudaRuntime = require("./electron/cuda-runtime");
 
 const isPackaged = Boolean(process.pkg);
 const root = process.env.APP_ROOT || (isPackaged ? path.dirname(process.execPath) : __dirname);
@@ -79,6 +80,9 @@ const whisperModelCatalog = [
   { id: "large-v3", label: "large-v3", size: "~3 GB" }
 ];
 const cudaRuntimePythonPackages = ["nvidia-cublas-cu12", "nvidia-cudnn-cu12"];
+const cudaWheelDir = process.env.APP_CUDA_CACHE_DIR || path.join(dataDir, ".cuda-wheels");
+const useCudaWheels = process.platform === "win32" && process.arch === "x64";
+let cudaInstall = null;
 const MAX_SUBTITLE_MERGE_GAP_MS = 650;
 const DANGLING_SUBTITLE_MERGE_GAP_MS = 2200;
 const PROTECTED_COMPACT_BRIDGE_GAP_MS = 2800;
@@ -97,6 +101,7 @@ const diarizationProgressByTask = new Map();
 const diarizationCollectingTasks = new Set();
 const activeJobOperations = new Map();
 const cancelledTaskIds = new Set();
+const activeDownloads = new Map();
 const taskLlmAbortControllers = new Map();
 const modelDownloadsInFlight = new Map();
 const { createSettingsStore } = require("./electron/settings-store");
@@ -214,6 +219,8 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === "GET" && req.url === "/api/ffmpeg-status") {
+      // An explicit check must see a new installation even within the probe cache TTL.
+      ffmpegResolveCache = null;
       return sendJson(res, 200, {
         ok: true,
         ...getFfmpegStatus()
@@ -221,7 +228,7 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === "POST" && req.url === "/api/ffmpeg-install") {
-      return handleInstallFfmpeg(req, res);
+      return runDownloadTask(req, res, handleInstallFfmpeg);
     }
 
     if (req.method === "GET" && req.url === "/api/xxl-engine/status") {
@@ -232,7 +239,7 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === "POST" && req.url === "/api/xxl-engine/download") {
-      return handleDownloadXxlEngine(req, res);
+      return runDownloadTask(req, res, handleDownloadXxlEngine);
     }
 
     if (req.method === "GET" && req.url === "/api/local-llm/status") {
@@ -240,7 +247,7 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === "POST" && req.url === "/api/local-llm/download") {
-      return handleDownloadLocalLlm(req, res);
+      return runDownloadTask(req, res, handleDownloadLocalLlm);
     }
 
     if (req.method === "POST" && req.url === "/api/local-llm/delete") {
@@ -252,7 +259,7 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === "POST" && req.url === "/api/crisp-asr/download") {
-      return handleDownloadCrispAsr(req, res);
+      return runDownloadTask(req, res, handleDownloadCrispAsr);
     }
 
     if (req.method === "POST" && req.url === "/api/crisp-asr/delete") {
@@ -290,7 +297,7 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === "POST" && req.url === "/api/asr-models/download") {
-      return handleDownloadAsrModel(req, res);
+      return runDownloadTask(req, res, handleDownloadAsrModel);
     }
 
     if (req.method === "POST" && req.url === "/api/asr-models/delete") {
@@ -308,7 +315,8 @@ async function handleRequest(req, res) {
     if (req.method === "GET" && req.url === "/api/cuda-status") {
       return sendJson(res, 200, {
         ok: true,
-        ...getCudaStatus()
+        ...getCudaStatus(),
+        download: useCudaWheels ? cudaRuntime.cachedProgress(cudaWheelDir) : null
       });
     }
 
@@ -1180,6 +1188,64 @@ async function handleTranscribeLocked(req, res, payload, job) {
   });
 }
 
+// The cancel endpoint signals this exact transfer. Its original POST settles
+// only after file handles and per-model locks have been released.
+async function runDownloadTask(req, res, handler) {
+  const id = getTaskId(req);
+  if (!id) return handler(req, res);
+  if (activeDownloads.has(id) || [...activeDownloads.values()].some(item => item.handler === handler)) {
+    return sendJson(res, 409, { error: "同类下载任务正在进行中。" });
+  }
+  const transfer = { handler, controller: new AbortController(), locked: false };
+  activeDownloads.set(id, transfer);
+  try {
+    return await handler(req, res);
+  } catch (error) {
+    if (!transfer.controller.signal.aborted) throw error;
+    const phase = transfer.paused ? "paused" : "stopped";
+    const detail = (transfer.paused ? "下载已暂停" : "下载已停止") + "，已保留进度。";
+    const progress = { ...activeTaskProgress.get(id), phase, detail, speed: 0, terminal: phase };
+    activeTaskProgress.set(id, progress);
+    appendTaskLog(id, detail);
+    return sendJson(res, 200, { ok: false, phase, progress });
+  } finally {
+    activeDownloads.delete(id);
+  }
+}
+
+function taskDownloader(taskId, label) {
+  return async options => {
+    const transfer = activeDownloads.get(taskId);
+    let last = 0, lastBytes = 0, speed = 0;
+    const publish = (phase, bytes, totalBytes, retries = 0) => {
+      if (!taskId) return;
+      const now = Date.now();
+      if (phase === "download" && last && now - last < 500 && bytes !== totalBytes) return;
+      if (last && now > last) speed = Math.max(0, (bytes - lastBytes) * 1000 / (now - last));
+      last = now;
+      lastBytes = bytes;
+      activeTaskProgress.set(taskId, {
+        phase, label, bytes, totalBytes, speed, retries, source: "direct-download",
+        percent: totalBytes ? Math.floor(bytes * 100 / totalBytes) : 0,
+        detail: phase === "check" ? "正在校验 " + label + "…" : label + " · " + formatBytes(bytes) +
+          (totalBytes ? " / " + formatBytes(totalBytes) : "")
+      });
+    };
+    const result = await downloadVerifiedFile({
+      ...options, signal: transfer?.controller.signal,
+      onStage(phase, bytes, total, retries) {
+        if (transfer) transfer.locked = phase === "check";
+        last = 0;
+        publish(phase, bytes, total, retries);
+      },
+      onProgress: (bytes, total, retries) => publish("download", bytes, total, retries)
+    });
+    if (taskId) activeTaskProgress.set(taskId, { ...activeTaskProgress.get(taskId),
+      phase: "install", detail: label + " 校验通过，正在安装…" });
+    return result;
+  };
+}
+
 async function handleDownloadAsrModel(req, res) {
   const payload = await readJsonBody(req);
   const model = typeof payload.model === "string" ? payload.model.trim() : "";
@@ -1213,8 +1279,9 @@ async function handleDownloadAsrModel(req, res) {
       probeFn: probeFasterWhisperRuntime
     });
 
+    if (isTaskCancelled(taskId)) throw new Error("下载已取消");
     setTaskProgress(taskId, 0, "正在连接模型下载站点…");
-    await runPython(pythonPath, buildWhisperDownloadArgs(model, normalizeAsrRuntime(payload)), {
+    const result = await runPython(pythonPath, buildWhisperDownloadArgs(model, normalizeAsrRuntime(payload)), {
       taskId,
       timeoutMs: getModelDownloadTimeoutMs(model),
       progressModel: model,
@@ -1230,10 +1297,14 @@ async function handleDownloadAsrModel(req, res) {
       });
     }
 
+    const retryCount = Number(result?.retryCount) || 0;
+    const recovery = retryCount ? `（期间自动重试 ${retryCount} 次）` : "";
+    setTaskProgress(taskId, 100, `Whisper ${model} 下载完成，文件校验通过${recovery}。`);
     sendJson(res, 200, {
       ok: true,
       model,
       alreadyDownloaded: false,
+      retryCount,
       models: listAsrModels()
     });
   } finally {
@@ -1538,64 +1609,103 @@ function handleDenoiseStatus(req, res) {
   });
 }
 
-async function handleInstallCuda(req, res) {
-  const status = getCudaStatus();
+async function handleInstallCuda(req, res, {
+  probe = getCudaStatus, python = resolvePython, install = installPythonPackages,
+  useWheels = useCudaWheels, dir = cudaWheelDir
+} = {}) {
+  const taskId = getTaskId(req);
+  if (cudaInstall) return sendJson(res, 409, { error: "已有 CUDA 下载或安装任务正在运行。" });
+  const status = probe();
   if (status.cudaInstalled && status.cudaRuntimeReady) {
-    return sendJson(res, 200, {
-      ok: true,
-      alreadyInstalled: true,
-      status
-    });
+    return sendJson(res, 200, { ok: true, alreadyInstalled: true, status });
   }
-
   if (!status.hasNvidiaGpu) {
     return sendJson(res, 400, { error: "未检测到 NVIDIA 显卡，无法启用 CUDA 识别。请使用 CPU 模式。" });
   }
 
+  const job = { taskId, controller: new AbortController(), interruptible: useWheels, paused: false };
+  cudaInstall = job;
+  const log = line => appendTaskLog(taskId, line);
+  const onClose = () => { if (job.interruptible && !res.writableEnded) job.controller.abort(); };
+  res.once("close", onClose);
+  let progress = { bytes: 0, totalBytes: 0, percent: 0 };
+  const update = next => {
+    progress = { ...progress, ...next, source: "cuda" };
+    if (taskId) activeTaskProgress.set(taskId, progress);
+  };
+  const terminal = (phase, detail) => {
+    setTaskProgress(taskId, progress.percent, detail, { ...progress, phase, terminal: phase });
+  };
   try {
-    const taskId = getTaskId(req);
-    const pythonPath = resolvePython();
-    if (!pythonPath) {
-      throw new Error("未找到可用的 Python 环境，无法安装 CUDA 运行库。");
+    const pythonPath = python();
+    if (!pythonPath || isUvManagedPython(pythonPath)) {
+      throw new Error("应用 Python 环境不可用，请重启程序后重试。");
     }
-    if (isUvManagedPython(pythonPath)) {
-      throw new Error("当前 Python 指向 uv 管理解释器本体，无法安装运行库。请重启程序让应用自动修复虚拟环境。");
+    let files = cudaRuntimePythonPackages;
+    if (useWheels) {
+      log("准备下载 CUDA 12 运行库。已校验的组件将直接复用，下载中断时保留进度。");
+      let logged = -1;
+      files = await cudaRuntime.downloadWheels(dir, {
+        signal: job.controller.signal,
+        onLog: log,
+        onProgress(p) {
+          const size = `${formatBytes(p.bytes)} / ${formatBytes(p.totalBytes)}`;
+          const speed = p.speed ? ` · ${formatBytes(p.speed)}/s` : "";
+          const detail = `${p.label} · ${p.detail || size + speed}`;
+          update({ ...p, detail });
+          if (p.phase === "download" && Math.floor(p.percent / 10) > logged) {
+            logged = Math.floor(p.percent / 10);
+            log(`CUDA 已下载 ${p.percent}%（${size}）`);
+          }
+        }
+      });
+      job.controller.signal.throwIfAborted();
     }
-
-    appendTaskLog(
-      taskId,
-      "CUDA install: installing CUDA 12 runtime packages into the application Python environment; existing system CUDA will not be modified."
-    );
-    await installPythonPackages(pythonPath, cudaRuntimePythonPackages, {
-      taskId,
-      label: "CUDA runtime",
-      upgrade: true,
-      timeoutMs: 60 * 60 * 1000
+    job.interruptible = false;
+    const detail = useWheels ? "三个组件已校验，正在离线安装到应用环境…" : "正在安装 CUDA 运行库…";
+    update({ phase: "install", detail, speed: 0 });
+    log(detail);
+    await install(pythonPath, files, {
+      taskId, label: "CUDA 运行库", localOnly: useWheels, reinstall: useWheels,
+      upgrade: !useWheels, timeoutMs: useWheels ? 10 * 60 * 1000 : 60 * 60 * 1000
     });
     cudaSmokeCache = null;
     cudaStatusCache = null;
+    update({ phase: "check", detail: "正在检测 CUDA 运行库…" });
+    const refreshed = probe();
+    if (!refreshed.cudaRuntimeReady) {
+      throw new Error(refreshed.cudaRuntimeMessage || "CUDA 运行库安装后未通过检测，请检查显卡驱动。");
+    }
+    if (useWheels) {
+      // Keep the verified wheels on failure. Only remove the three installers after a successful probe.
+      for (const file of files) await fs.promises.unlink(file).catch(() => {});
+    }
+    progress.percent = 100;
+    terminal("done", "CUDA 12 运行库已安装并通过检测。");
+    return sendJson(res, 200, { ok: true, alreadyInstalled: false, status: refreshed });
   } catch (error) {
-    const message = String(error.message || "");
-    appendTaskLog(getTaskId(req), `CUDA runtime install failed: ${message}`);
-    return sendJson(res, 500, {
-      error: `${message}\n程序不会卸载或修改系统已有 CUDA。可先改用 CPU，或手动安装 CUDA 12/cuDNN 运行库后重新检测。`
-    });
+    if (job.controller.signal.aborted) {
+      const phase = job.paused ? "paused" : "stopped";
+      const cached = cudaRuntime.cachedProgress(dir);
+      update({ ...cached, percent: Math.floor(cached.bytes * 100 / cached.totalBytes), speed: 0 });
+      terminal(phase, `CUDA 下载已${job.paused ? "暂停" : "停止"}，已保留 ${formatBytes(cached.bytes)}，可继续下载。`);
+      return sendJson(res, 200, { ok: false, phase, progress: activeTaskProgress.get(taskId) });
+    }
+    // Child output has already been streamed. Never append the entire uv transcript a second time.
+    const message = progress.phase === "install"
+      ? (/ENOSPC|no space|os error 112/i.test(error.message) ? "磁盘空间不足，清理空间后可重试。"
+        : "CUDA 运行库安装失败，请查看运行日志后重试。")
+      : String(error.message || "CUDA 下载失败。").split(/\r?\n/)[0].slice(0, 220);
+    if (useWheels) {
+      const cached = cudaRuntime.cachedProgress(dir);
+      update({ ...cached, percent: Math.floor(cached.bytes * 100 / cached.totalBytes), speed: 0 });
+    }
+    terminal("failed", message);
+    return sendJson(res, 500, { error: message, progress: activeTaskProgress.get(taskId) });
+  } finally {
+    res.off("close", onClose);
+    cudaInstall = null;
   }
-
-  const refreshed = getCudaStatus();
-  if (!refreshed.cudaRuntimeReady) {
-    const message = refreshed.cudaRuntimeMessage ||
-      "CUDA runtime packages were installed, but the CUDA 12/cuDNN runtime required by faster-whisper is still unavailable.";
-    appendTaskLog(getTaskId(req), `CUDA install verification failed: ${message}`);
-    return sendJson(res, 500, { error: message, status: refreshed });
-  }
-
-  sendJson(res, 200, {
-    ok: true,
-    alreadyInstalled: false,
-    command: `pip install --upgrade ${cudaRuntimePythonPackages.join(" ")}`,
-    status: refreshed
-  });
 }
 
 async function handleInstallFfmpeg(req, res) {
@@ -1618,8 +1728,8 @@ async function handleInstallFfmpeg(req, res) {
   let method = "";
   let wingetError = "";
 
-  // 1) Prefer winget when present (system-managed, auto-updates).
-  if (status.wingetAvailable) {
+  // The desktop UI requests a resumable portable installation. Keep winget for legacy clients.
+  if (status.wingetAvailable && req.headers["x-download-mode"] !== "portable") {
     try {
       appendTaskLog(taskId, "FFmpeg install: starting winget install Gyan.FFmpeg.");
       await runProcess(
@@ -1647,6 +1757,7 @@ async function handleInstallFfmpeg(req, res) {
       ffmpegResolveCache = null;
       method = method || "portable-download";
     } catch (error) {
+      if (isTaskCancelled(taskId)) throw error;
       const detail = wingetError ? `winget: ${wingetError}; download: ${error.message}` : error.message;
       return sendJson(res, 500, { error: `FFmpeg install failed. ${detail}` });
     }
@@ -1800,19 +1911,6 @@ async function handleDownloadLocalLlm(req, res) {
   modelDownloadsInFlight.set(downloadKey, true);
   const isCancelled = () => isTaskCancelled(taskId);
   const log = (line) => appendTaskLog(taskId, line);
-  let lastReportAt = 0;
-  const reporter = (label, base, span) => (received, total) => {
-    const now = Date.now();
-    if (now - lastReportAt < 700 && received < total) {
-      return;
-    }
-    lastReportAt = now;
-    activeTaskProgress.set(taskId, {
-      source: "direct-download",
-      percent: Math.round(base + (span * received) / Math.max(1, total)),
-      detail: `${label}：${(received / 1e9).toFixed(2)} / ${(total / 1e9).toFixed(2)} GB`
-    });
-  };
   try {
     if (!localLlm.runtimeStatus(dataDir).installed) {
       await localLlm.installLlamaCppRuntime({
@@ -1820,15 +1918,16 @@ async function handleDownloadLocalLlm(req, res) {
         log,
         isCancelled,
         extractZip: extractZipWithPowerShellAsync,
-        onProgress: reporter("下载推理引擎", 0, 5)
+        download: taskDownloader(taskId, "翻译引擎")
       });
     }
-    await localLlm.downloadLocalLlmModel({ dataDir, modelId: model.id, log, isCancelled, onProgress: reporter(`下载 ${model.label}`, 5, 94) });
+    await localLlm.downloadLocalLlmModel({ dataDir, modelId: model.id, log, isCancelled, download: taskDownloader(taskId, model.label) });
     setTaskProgress(taskId, 100, `${model.label} 已就绪。`);
     sendJson(res, 200, { ok: true, ...getLocalLlmStatus() });
   } catch (error) {
+    if (isCancelled()) throw error;
     appendTaskLog(taskId, `本地模型下载失败：${error.message}`);
-    sendJson(res, isCancelled() ? 499 : 500, { error: `本地模型下载失败：${error.message}`, ...getLocalLlmStatus() });
+    sendJson(res, 500, { error: `本地模型下载失败：${error.message}`, ...getLocalLlmStatus() });
   } finally {
     modelDownloadsInFlight.delete(downloadKey);
   }
@@ -1879,20 +1978,6 @@ async function handleDownloadCrispAsr(req, res) {
   modelDownloadsInFlight.set(downloadKey, true);
   const isCancelled = () => isTaskCancelled(taskId);
   const log = (line) => appendTaskLog(taskId, line);
-  let lastReportAt = 0;
-  const reporter = (label, base, span) => (received, total) => {
-    const now = Date.now();
-    if (now - lastReportAt < 700 && received < total) {
-      return;
-    }
-    lastReportAt = now;
-    const fmt = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${Math.round(b / 1e6)} MB`);
-    activeTaskProgress.set(taskId, {
-      source: "direct-download",
-      percent: Math.round(base + (span * received) / Math.max(1, total)),
-      detail: `${label}：${fmt(received)} / ${fmt(total)}`
-    });
-  };
   try {
     if (!crispAsr.runtimeStatus(dataDir, { probe: false }).allVariantsInstalled) {
       if (!crispAsrRuntimeInstallInFlight) {
@@ -1902,7 +1987,7 @@ async function handleDownloadCrispAsr(req, res) {
             log,
             isCancelled,
             extractZip: extractZipWithPowerShellAsync,
-            onProgress: reporter("下载 CrispASR 引擎", 0, 12)
+            download: taskDownloader(taskId, "CrispASR 引擎")
           })
           .finally(() => {
             crispAsrRuntimeInstallInFlight = null;
@@ -1915,13 +2000,14 @@ async function handleDownloadCrispAsr(req, res) {
       modelId: model.id,
       log,
       isCancelled,
-      onProgress: reporter(`下载 ${model.label}`, 12, 87)
+      download: taskDownloader(taskId, model.label)
     });
     setTaskProgress(taskId, 100, `${model.label} 已就绪。`);
     sendJson(res, 200, { ok: true, ...getCrispAsrStatus() });
   } catch (error) {
+    if (isCancelled()) throw error;
     appendTaskLog(taskId, `Cohere 语音模型下载失败：${error.message}`);
-    sendJson(res, isCancelled() ? 499 : 500, { error: `Cohere 语音模型下载失败：${error.message}`, ...getCrispAsrStatus() });
+    sendJson(res, 500, { error: `Cohere 语音模型下载失败：${error.message}`, ...getCrispAsrStatus() });
   } finally {
     modelDownloadsInFlight.delete(downloadKey);
   }
@@ -3820,6 +3906,29 @@ async function handleDeleteJob(req, res) {
 async function handleCancelTask(req, res) {
   const payload = await readJsonBody(req);
   const taskId = String(payload.taskId || "").trim();
+  // Stop only this transfer. A selected video is unrelated to an environment installation.
+  if (payload.cudaAction || (cudaInstall && taskId === cudaInstall.taskId)) {
+    if (!cudaInstall || cudaInstall.taskId !== taskId) {
+      return sendJson(res, 409, { error: "本次 CUDA 下载已结束。" });
+    }
+    if (!cudaInstall.interruptible) {
+      return sendJson(res, 409, { error: "正在写入运行库，请等待安装完成。" });
+    }
+    cudaInstall.paused = payload.cudaAction === "pause";
+    cudaInstall.controller.abort();
+    return sendJson(res, 200, { ok: true });
+  }
+  const transfer = activeDownloads.get(taskId);
+  if (payload.downloadAction || transfer) {
+    if (!transfer) return sendJson(res, 409, { error: "本次下载已结束。" });
+    if (transfer.locked) return sendJson(res, 409, { error: "正在校验或安装，请等待完成。" });
+    transfer.paused = payload.downloadAction === "pause";
+    cancelledTaskIds.add(taskId);
+    scheduleCancelledTaskCleanup(taskId);
+    transfer.controller.abort();
+    killTrackedProcesses(`task:${taskId}`);
+    return sendJson(res, 200, { ok: true });
+  }
   const jobId = String(payload.jobId || "").trim();
   let killed = 0;
 
@@ -6058,11 +6167,19 @@ function recommendedWhisperModelId(backend = getBuiltinAsrBackend()) {
   return backend === "mlx" ? "large-v3" : "";
 }
 
+function whisperPartialBytes(id) {
+  const dir = getLocalWhisperModelDir(id);
+  if (!fs.existsSync(dir)) return 0;
+  const names = fs.readdirSync(dir);
+  return names.some(name => name.endsWith(".part")) ? getDirectorySize(dir) : 0;
+}
+
 function listAsrModels() {
   const recommended = recommendedWhisperModelId();
   return whisperModelCatalog.map((model) => ({
     ...model,
     downloaded: hasDownloadedWhisperModel(model.id),
+    partialBytes: whisperPartialBytes(model.id),
     ...(model.id === recommended ? { recommended: true } : {})
   }));
 }
@@ -6620,7 +6737,8 @@ function getPythonCudaRuntimeDirs() {
     "cudnn64_9.dll",
     "cudnn64_8.dll",
     "cudnn_ops64_9.dll",
-    "cudnn_ops64_8.dll"
+    "cudnn_ops64_8.dll",
+    "nvrtc64_120_0.dll"
   ];
   const dirs = [];
   for (const sitePackageDir of getPythonSitePackagesDirs(pythonPath)) {
@@ -6696,6 +6814,7 @@ function getFfmpegStatus() {
     path: ffmpegPath || "",
     version: firstLine,
     wingetAvailable: runCommandCapture("winget", ["--version"]).ok,
+    partialBytes: fs.statSync(path.join(binDir, "ffmpeg-download.zip.part"), { throwIfNoEntry: false })?.size || 0,
     bundled: Boolean(findBundledFfmpeg())
   };
 }
@@ -6780,6 +6899,8 @@ function getXxlEngineStatus() {
   const exePath = findFasterWhisperXxlExe();
   return {
     supported: isXxlEngineSupported(),
+    required: !exePath && isXxlEngineRequiredForAsr({}),
+    partialBytes: fs.statSync(path.join(binDir, "faster-whisper-xxl-download.7z.tmp.part"), { throwIfNoEntry: false })?.size || 0,
     installed: Boolean(exePath),
     path: exePath || "",
     version: exePath ? ensureXxlVersionProbe(exePath) : ""
@@ -6792,89 +6913,11 @@ async function verifyDownload(file, sha256, label) {
   }
 }
 
-// Downloads a URL to destPath, following GitHub's redirect to its CDN.
-// Reports byte progress through the existing utility progress channel.
 function downloadFileWithRedirects(url, destPath, options = {}) {
-  const { taskId = "", label = "Download", maxRedirects = 6 } = options;
-  return new Promise((resolve, reject) => {
-    const visit = (currentUrl, redirectsLeft) => {
-      let request;
-      try {
-        const source = new URL(currentUrl);
-        if (source.protocol !== "https:" || source.username || source.password) {
-          throw new Error("安装包下载仅支持不含账户信息的 HTTPS 地址。");
-        }
-        request = https.get(source, { headers: { "User-Agent": "ai-subtitle-studio" } }, (response) => {
-          const statusCode = response.statusCode || 0;
-          if (statusCode >= 300 && statusCode < 400 && response.headers.location) {
-            response.resume();
-            if (redirectsLeft <= 0) {
-              reject(new Error("Too many redirects while downloading FFmpeg."));
-              return;
-            }
-            try {
-              visit(new URL(response.headers.location, currentUrl).toString(), redirectsLeft - 1);
-            } catch {
-              reject(new Error("Invalid download redirect."));
-            }
-            return;
-          }
-          if (statusCode !== 200) {
-            response.resume();
-            reject(new Error("Download failed with HTTP " + statusCode));
-            return;
-          }
-
-          const totalBytes = Number(response.headers["content-length"] || 0);
-          let received = 0;
-          let lastReportAt = 0;
-          const fileStream = fs.createWriteStream(destPath);
-          response.on("data", (chunk) => {
-            received += chunk.length;
-            // Optional cooperative cancellation (XXL engine download): abort
-            // the transfer as soon as /api/tasks/cancel marks the task.
-            if (options.isCancelled && options.isCancelled()) {
-              response.destroy();
-              try {
-                fileStream.close(() => {});
-              } catch {}
-              request.destroy(new Error(`${label} cancelled.`));
-              return;
-            }
-            const now = Date.now();
-            if (taskId && now - lastReportAt > 700) {
-              lastReportAt = now;
-              const mb = (received / 1048576).toFixed(1);
-              const pctText = totalBytes
-                ? `, ${Math.round((received / totalBytes) * 100)}%`
-                : "";
-              const percent = totalBytes ? Math.max(1, Math.min(95, Math.round((received / totalBytes) * 95))) : 30;
-              activeTaskProgress.set(taskId, {
-                source: "direct-download",
-                percent,
-                detail: `${label}: ${mb} MB${totalBytes ? ` / ${(totalBytes / 1048576).toFixed(1)} MB` : ""}${pctText}`
-              });
-            }
-          });
-          response.pipe(fileStream);
-          fileStream.on("finish", () => fileStream.close(() => resolve(destPath)));
-          fileStream.on("error", (error) => {
-            try {
-              fs.unlinkSync(destPath);
-            } catch {}
-            reject(error);
-          });
-        });
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      request.on("error", reject);
-      request.setTimeout(20 * 60 * 1000, () => {
-        request.destroy(new Error("FFmpeg download timed out."));
-      });
-    };
-    visit(url, maxRedirects);
+  const { taskId = "", label = "下载", maxRedirects = 6, sha256 } = options;
+  return taskDownloader(taskId, label)({
+    urls: [url], destPath, sha256, maxRedirects, httpsOnly: true,
+    isCancelled: () => isTaskCancelled(taskId), log: line => appendTaskLog(taskId, line)
   });
 }
 
@@ -6959,16 +7002,14 @@ async function installBundledFfmpeg(taskId = "") {
   fs.mkdirSync(binDir, { recursive: true });
   const zipPath = path.join(binDir, "ffmpeg-download.zip");
   try {
-    setTaskProgress(taskId, 5, `FFmpeg: downloading portable build from ${ffmpegDownloadUrl}`);
-    await downloadFileWithRedirects(ffmpegDownloadUrl, zipPath, { taskId, label: "下载 FFmpeg" });
-
-    await verifyDownload(zipPath, ffmpegSha256, "FFmpeg");
-    setTaskProgress(taskId, 96, "FFmpeg: extracting downloaded build");
+    setTaskProgress(taskId, 0, "正在连接 FFmpeg 下载源…");
+    await downloadFileWithRedirects(ffmpegDownloadUrl, zipPath, { taskId, label: "FFmpeg", sha256: ffmpegSha256 });
+    setTaskProgress(taskId, 100, "正在解压 FFmpeg…", { phase: "install" });
     // Re-extract cleanly: drop any previous partial bundle first.
     try {
       fs.rmSync(ffmpegBundleDir, { recursive: true, force: true });
     } catch {}
-    extractZipWithPowerShell(zipPath, ffmpegBundleDir);
+    await extractZipWithPowerShellAsync(zipPath, ffmpegBundleDir);
 
     const ffmpegPath = findBundledFfmpeg();
     if (!ffmpegPath) {
@@ -7047,17 +7088,8 @@ async function ensureSevenZipExtractor(taskId) {
     return extractorPath;
   }
   appendTaskLog(taskId, "系统 tar 不支持 7z，正在下载 7zr 解压工具。");
-  const pending = extractorPath + ".part";
-  try {
-    await downloadFileWithRedirects(sevenZipUrl, pending, {
-      taskId, label: "下载 7zr 解压工具", isCancelled: () => isTaskCancelled(taskId)
-    });
-    await verifyDownload(pending, sevenZipSha256, "7zr");
-    fs.renameSync(pending, extractorPath);
-    return extractorPath;
-  } finally {
-    fs.rmSync(pending, { force: true });
-  }
+  await downloadFileWithRedirects(sevenZipUrl, extractorPath, { taskId, label: "7zr 解压工具", sha256: sevenZipSha256 });
+  return extractorPath;
 }
 
 async function extractXxlEngineArchive(archivePath, options = {}) {
@@ -7097,10 +7129,15 @@ async function installXxlEngine(taskId = "") {
   const stagingDir = path.join(binDir, ".xxl-extract-tmp");
   const isCancelled = () => isTaskCancelled(taskId);
   try {
-    setTaskProgress(taskId, 2, "XXL 引擎：开始下载（约 1.4GB）");
+    // Fetch the small prerequisite first so stopping it never discards a verified 1.4 GB archive.
+    if (!fs.existsSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe"))) {
+      await ensureSevenZipExtractor(taskId);
+    }
+    setTaskProgress(taskId, 0, "XXL 引擎：开始下载（约 1.4GB）");
     const usedUrl = await downloadWithMirrorFallback(XXL_ENGINE_DOWNLOAD_URLS, tmpPath, {
       taskId,
-      label: "下载 XXL 引擎",
+      label: "XXL 引擎",
+      sha256: xxlSha256,
       isCancelled
     });
     appendTaskLog(taskId, `XXL 引擎包下载完成：${usedUrl}`);
@@ -7111,14 +7148,13 @@ async function installXxlEngine(taskId = "") {
         `XXL 引擎包大小异常（${formatBytes(size)}，预期约 ${formatBytes(XXL_ENGINE_APPROX_BYTES)}），下载可能不完整，请重试。`
       );
     }
-    await verifyDownload(tmpPath, xxlSha256, "XXL");
     if (isCancelled()) throw new Error("XXL 引擎下载已取消。");
     fs.renameSync(tmpPath, archivePath);
 
-    setTaskProgress(taskId, 96, "XXL 引擎：正在解压（约需 1-2 分钟）");
+    setTaskProgress(taskId, 100, "XXL 引擎：正在解压（约需 1-2 分钟）", { phase: "install" });
     const exePath = await extractXxlEngineArchive(archivePath, { taskId });
 
-    setTaskProgress(taskId, 99, "XXL 引擎：正在验证引擎可运行");
+    setTaskProgress(taskId, 100, "XXL 引擎：正在验证引擎可运行", { phase: "install" });
     const smoke = await smokeTestXxlEngine(exePath);
     if (!smoke.ok) {
       // Carry the probe's first output line so a CUDA-class failure (cuBLAS
@@ -7474,6 +7510,7 @@ async function installPythonPackages(pythonPath, packageNames, options = {}) {
 
   const uvPath = resolveUv();
   const indexArgs = [
+    ...(options.localOnly ? ["--no-index", "--no-deps", ...(uvPath ? ["--offline"] : ["--disable-pip-version-check"])] : []),
     ...(options.indexUrl ? ["--index-url", options.indexUrl] : []),
     ...(options.extraIndexUrl ? ["--extra-index-url", options.extraIndexUrl] : [])
   ];
@@ -8001,7 +8038,7 @@ function formatModelDownloadDetail(model, progress = {}) {
   const sizePart = totalBytes
     ? `已下载 ${formatBytes(bytes)} / ${formatBytes(totalBytes)}${bytePercent ? `，约 ${bytePercent}%` : ""}`
     : `已下载 ${formatBytes(bytes)}`;
-  const speedPart = speed ? `，速度 ${formatBytes(speed)}/s` : "，暂无新增数据，等待网络响应或缓存写入";
+  const speedPart = speed ? `，速度 ${formatBytes(speed)}/s` : "";
   const hfPart = progress.hfDetail ? `; ${progress.hfDetail}` : "";
   return `${sizePart}${speedPart}${hfPart}`;
 }
@@ -8147,6 +8184,8 @@ function killTimedOutChild(child) {
 }
 
 function killAllTrackedProcesses() {
+  cudaInstall?.controller.abort();
+  for (const transfer of activeDownloads.values()) transfer.controller.abort();
   localLlm.stopLocalLlmServer({ force: true });
   let killed = 0;
   for (const key of Array.from(activeTasks.keys())) {
@@ -8172,7 +8211,7 @@ function countActiveTaskProcesses() {
 function countActiveWork() {
   const processes = countActiveTaskProcesses();
   const llmTasks = taskLlmAbortControllers.size;
-  const modelDownloads = modelDownloadsInFlight.size;
+  const modelDownloads = Math.max(activeDownloads.size, modelDownloadsInFlight.size) + (cudaInstall?.interruptible ? 1 : 0);
   return {
     active: processes + llmTasks + modelDownloads,
     breakdown: { processes, llmTasks, modelDownloads }
@@ -21163,6 +21202,9 @@ function sendJson(res, status, payload) {
 }
 
 module.exports = {
+  handleInstallCuda,
+  runDownloadTask,
+  taskDownloader,
   killAllTrackedProcesses,
   getServerStartupError,
   getSegmentPrimaryTranslationText,

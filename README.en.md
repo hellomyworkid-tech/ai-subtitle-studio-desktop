@@ -13,7 +13,11 @@
   <a href="SECURITY.md">Security</a>
 </p>
 
-**Development version 0.1.0**　Source is available under [GPL-3.0-only](LICENSE). No official installers have been released. See the [third-party notices](NOTICE.md) and [privacy guide](PRIVACY.md).
+**Development version 0.1.0**　Source is available under [GPL-3.0-only](LICENSE). See the [third-party notices](NOTICE.md) and [privacy guide](PRIVACY.md).
+
+**[Download the Windows x64 installer and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.1)** · 0.1.0 Beta 1
+
+The installer is unsigned. Before upgrading, quit the app and back up the `data` folder in the installation directory to preserve models, partial downloads and task history.
 
 ## Workflow
 

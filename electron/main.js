@@ -44,6 +44,11 @@ if (app.isPackaged) {
     ? fallbackDataDir
     : exeDataDir;
   process.env.APP_SETTINGS_DIR = process.env.APP_DATA_DIR === exeDataDir ? exeDataDir : app.getPath("userData");
+  // NSIS can replace the installation directory during an upgrade. Keep the
+  // temporary CUDA wheels across upgrades, but leave portable builds self-contained.
+  if (process.platform === "win32" && !process.env.PORTABLE_EXECUTABLE_DIR && process.env.LOCALAPPDATA) {
+    process.env.APP_CUDA_CACHE_DIR = path.join(process.env.LOCALAPPDATA, "ai-subtitle-studio", "cuda-wheels");
+  }
   windowStatePath = path.join(process.env.APP_DATA_DIR, "window-state.json");
 }
 process.env.OPEN_BROWSER = "0";

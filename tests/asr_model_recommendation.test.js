@@ -39,10 +39,11 @@ test("faster-whisper (Windows) recommends nothing, as before", () => {
   assert.deepEqual(models.filter((model) => model.recommended), []);
 });
 
-test("the settings label the recommended model and preselect it for download", () => {
+test("the model label distinguishes a recommended download from an installed model", () => {
   const app = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
-  assert.match(app, /function asrModelOptionLabel\(model\) \{\s*return model\.recommended \? `\$\{model\.label\}（推荐）` : model\.label;/);
-  const refresh = app.slice(app.indexOf("async function refreshAsrModels("));
-  assert.match(refresh, /option\.textContent = asrModelOptionLabel\(model\);/);
-  assert.match(refresh, /const recommendedMissing = missing\.find\(\(model\) => model\.recommended\);\s*if \(recommendedMissing\) \{\s*downloadAsrModel\.value = recommendedMissing\.id;/);
+  const source = app.match(/function asrModelOptionLabel\(model\) \{[\s\S]*?\r?\n\}/)[0];
+  const label = require("node:vm").runInNewContext(`(${source})`);
+  const model = withBackend("mlx", () => listAsrModels().find(item => item.recommended));
+  assert.equal(label(model), "large-v3（推荐） · 约 3 GB · 未下载");
+  assert.equal(label({ ...model, downloaded: true }), "large-v3（推荐） · 约 3 GB · 已下载");
 });

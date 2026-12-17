@@ -334,7 +334,8 @@ test("the page starts cleanly with Cohere ASR saved, binds buttons, and keeps th
   }
   await settle();
   assert.equal(page.element("#asrChineseEngine").value, "cohere");
-  assert.match(page.element("#cohereAsrModel").innerHTML, /Cohere Transcribe 2\.0 Q5_K.*已下载/);
+  assert.match(page.element("#cohereAsrModel").innerHTML, /Q5_K · 1\.5 GB · 推荐 · 已下载/);
+  assert.doesNotMatch(page.element("#cohereAsrModel").innerHTML, /推荐.*推荐/);
   assert.equal(vm.runInContext("getAsrSettings().cohereModel", sandbox), "cohere-2-q4_k");
   assert.equal(page.element("#downloadCohereAsrButton").disabled, true);
 });
@@ -350,13 +351,461 @@ test("a launch with Cohere ASR and no downloaded model enables download and does
   await settle();
   assert.equal(page.element("#downloadCohereAsrButton").disabled, false);
   assert.equal(page.element("#downloadCohereAsrButton").textContent, "下载模型");
-  assert.match(page.element("#cohereAsrStatus").textContent, /未下载/);
+  assert.match(page.element("#cohereAsrModel").innerHTML, /Q5_K · 1\.5 GB · 推荐 · 未下载/);
+  assert.match(page.element("#cohereAsrStatus").textContent, /一并安装 CrispASR/);
+});
+
+test("the environment shortcut follows Settings, opens the runtime panel and refreshes both probes", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  assert.match(html.slice(0, html.indexOf("</header>")), /id="modelSettingsButton"[\s\S]+id="envHealthButton"/);
+  assert.equal(html.match(/id="envHealthButton"/g).length, 1);
+  const { page, sandbox } = startPage({ responses: {
+    "/api/cuda-status": { hasNvidiaGpu: true, cudaInstalled: false }
+  } });
+  const button = page.element("#envHealthButton");
+  assert.equal(button.dataset.tone, "checking");
+  await settle();
+  const responses = {
+    "/api/ffmpeg-status": { installed: true },
+    "/api/cuda-status": { supported: true, hasNvidiaGpu: false }
+  };
+  sandbox.fetch = async url => ({ ok: true, json: async () => responses[url] });
+  page.listeners("#envHealthButton").click[0]();
+  await settle();
+  assert.equal(vm.runInContext("settingsDrawerOpen", sandbox), true);
+  assert.equal(button.dataset.tone, "ready");
+  assert.match(button.title, /已就绪/);
+  assert.equal(page.element("#installFfmpegButton").disabled, true);
+  responses["/api/cuda-status"] = { hasNvidiaGpu: true, cudaInstalled: false };
+  await sandbox.refreshCudaStatus();
+  assert.equal(button.dataset.tone, "warning");
+  assert.match(button.title, /CPU/);
+  page.element("#asrDevice").value = "cuda";
+  sandbox.renderEnvironment();
+  assert.equal(button.dataset.tone, "error");
+  page.element("#asrDevice").value = "cpu";
+  sandbox.renderEnvironment();
+  assert.equal(button.dataset.tone, "ready");
+});
+
+test("missing FFmpeg is actionable before extraction and export, without blocking cached audio or subtitle editing", async () => {
+  const { page, sandbox } = startPage({ responses: {
+    "/api/health": { ffmpeg: false }, "/api/ffmpeg-status": { installed: false }
+  } });
+  const run = expression => vm.runInContext(expression, sandbox);
+  const hint = page.element("#stepEnvironment");
+  await settle();
+  assert.equal(page.element("#envHealthButton").dataset.tone, "error");
+  assert.equal(hint.classList.contains("hidden"), true);
+  run('selectedFile = { name: "clip.mp4" }; setWorkflowView("extract")');
+  assert.equal(hint.classList.contains("hidden"), false);
+  assert.match(page.element("#stepEnvironmentMessage").textContent, /提取.*FFmpeg/);
+  assert.equal(page.element("#audioStageState").textContent, "待安装");
+  assert.match(page.element("#audioStageStatus").textContent, /未检测到 FFmpeg/);
+  sandbox.setFfmpegUi("ready");
+  assert.equal(page.element("#audioStageState").textContent, "已就绪");
+  assert.equal(hint.classList.contains("hidden"), true);
+  sandbox.setFfmpegUi("missing");
+  await sandbox.handlePrimaryAction();
+  await settle();
+  assert.equal(run("settingsDrawerOpen && !activeTaskController"), true);
+  assert.equal(page.element("#installFfmpegButton").disabled, false);
+  run('closeModelSettings(); currentJobId = "audio"; setWorkflowView("transcribe")');
+  assert.equal(hint.classList.contains("hidden"), true);
+  run('currentStage = "translated"; setWorkflowView("translate")');
+  assert.equal(hint.classList.contains("hidden"), true);
+  run('setWorkflowView("export")');
+  assert.match(page.element("#stepEnvironmentMessage").textContent, /压制.*FFmpeg/);
+  page.listeners("#stepEnvironmentAction").click[0]();
+  await settle();
+  assert.equal(run("settingsDrawerOpen"), true);
+  sandbox.setFfmpegUi("ready");
+  assert.equal(hint.classList.contains("hidden"), true);
+});
+
+test("the recognition hint follows the selected engine, language and dependencies", async () => {
+  const { page, sandbox } = startPage({ responses: {
+    "/api/health": { ffmpeg: true },
+    "/api/asr-models": { models: [] },
+    "/api/xxl-engine/status": { installed: false, supported: true },
+    "/api/denoise-status": { installed: false },
+    "/api/cuda-status": { hasNvidiaGpu: false },
+    "/api/crisp-asr/status": cohereStatus()
+  } });
+  const run = expression => vm.runInContext(expression, sandbox);
+  await settle();
+  run('selectedFile = { name: "clip.mp4" }; setWorkflowView("extract")');
+  assert.match(page.element("#topbarEngineLabel").textContent, /Whisper 未下载/);
+  assert.equal(run("stepRequirement().target === asrModel"), true);
+  let focused = false;
+  page.element("#asrModel").focus = () => { focused = true; };
+  page.listeners("#stepEnvironmentAction").click[0]();
+  assert.equal(focused, true);
+  run('asrChineseEngine.value = "cohere"; asrLanguage.value = "ja"');
+  assert.equal(run("stepRequirement()"), null);
+  run('asrChineseEngine.value = "funasr"; asrLanguage.value = "zh"');
+  assert.equal(run("stepRequirement()"), null);
+  run('asrLanguage.value = "en"');
+  assert.equal(run("stepRequirement().target === asrModel"), true);
+  await sandbox.refreshAsrModels([{ id: "base", label: "base", downloaded: true }]);
+  assert.equal(run("stepRequirement().target === downloadXxlEngineButton"), true);
+  run('latestXxlEngineStatus = { supported: false }; asrDevice.value = "cuda"');
+  assert.equal(run("stepRequirement().target === asrDevice"), true);
+  run('asrDevice.value = "auto"; asrDenoiseMode.value = "mdx-net"');
+  assert.equal(run("stepRequirement().target === asrDenoiseMode"), true);
+  run('denoiseInstalled = true; renderEnvironment()');
+  assert.equal(page.element("#stepEnvironment").classList.contains("hidden"), true);
+});
+
+test("batch jobs check FFmpeg only for files that need extraction and for video export", async () => {
+  const { sandbox } = startPage({ responses: { "/api/ffmpeg-status": { installed: false } } });
+  const run = expression => vm.runInContext(expression, sandbox);
+  run('batchMode = true; batchItems = [{ jobId: "1", transcriptFile: "1.srt", translatedFile: "t.srt" }, {}]; setFfmpegUi("missing")');
+  await sandbox.runBatchRecognize();
+  await settle();
+  assert.equal(run("settingsDrawerOpen && !batchActive"), true);
+  run('closeModelSettings(); batchItems[1].jobId = "2"');
+  assert.equal(sandbox.batchNeedsExtraction(), false);
+  assert.equal((await sandbox.runExportPreflight()).ok, false);
+  await sandbox.runBatchExport();
+  await settle();
+  assert.equal(run("settingsDrawerOpen && !batchActive"), true);
+  sandbox.setFfmpegUi("ready");
+  assert.equal((await sandbox.runExportPreflight()).ok, true);
+});
+
+test("a late or failed environment check never replaces a newer result or claims a missing installation", async () => {
+  const { page, sandbox } = startPage({ responses: { "/api/cuda-status": { hasNvidiaGpu: false } } });
+  let finish;
+  sandbox.fetch = () => new Promise(resolve => { finish = resolve; });
+  const late = sandbox.checkServer();
+  sandbox.fetch = async () => ({ ok: true, json: async () => ({ installed: true }) });
+  await sandbox.refreshFfmpegStatus();
+  finish({ ok: true, json: async () => ({ ffmpeg: false }) });
+  await late;
+  assert.equal(page.element("#envHealthButton").dataset.tone, "ready");
+  sandbox.fetch = async () => { throw new Error("offline"); };
+  await sandbox.refreshFfmpegStatus();
+  assert.equal(page.element("#envHealthButton").dataset.tone, "error");
+  assert.match(page.element("#runtimeSummary").textContent, /无法检测/);
+  assert.equal(page.element("#installFfmpegButton").disabled, true);
+});
+
+test("the engine is selected first and only the effective engine's model is offered", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  for (const model of ['id="asrModel"', 'id="cohereAsrModel"', 'class="asr-fixed-model"']) {
+    assert.ok(html.indexOf('id="asrChineseEngine"') < html.indexOf(model));
+  }
+  assert.doesNotMatch(html, /id="downloadAsrModel"|Whisper Model/);
+  for (const id of ["downloadAsrButton", "downloadXxlEngineButton"]) {
+    const button = html.match(new RegExp(`<button[^>]*id="${id}"[^>]*>`))[0];
+    assert.match(button, /class="primary-button"/);
+  }
+  const { page, sandbox } = startPage({ responses: { "/api/crisp-asr/status": cohereStatus() } });
+  await settle();
+  const run = expression => vm.runInContext(expression, sandbox);
+  const fields = ["whisper", "cohere", "funasr"].map(key => "." + key + "-asr-field");
+  sandbox.document.querySelectorAll = name => fields.includes(name) ? [page.element(name)] : [];
+  sandbox.showAppConfirm = async () => true;
+  const choose = async engine => {
+    page.element("#asrChineseEngine").value = engine;
+    await page.listeners("#asrChineseEngine").change[0]();
+  };
+  const visible = () => fields.filter(name => !page.element(name).classList.contains("hidden"));
+  page.element("#asrDenoiseMode").value = "mdx-net";
+  await choose("funasr");
+  assert.deepEqual(visible(), [".funasr-asr-field"]);
+  assert.equal(run("recognitionSettings().denoiseMode"), "off");
+  assert.equal(page.element("#asrDeviceField").classList.contains("hidden"), true);
+  assert.equal(page.element("#funAsrAutoHint").hidden, false);
+  page.element("#asrLanguage").value = "en";
+  page.listeners("#asrLanguage").change[0]();
+  assert.deepEqual(visible(), [".whisper-asr-field"]);
+  assert.match(page.element("#asrChineseEngineHint").textContent, /本次将使用 Whisper/);
+  assert.equal(run("recognitionSettings().denoiseMode"), "mdx-net");
+  await choose("cohere");
+  assert.deepEqual(visible(), [".cohere-asr-field"]);
+  assert.equal(page.element("#asrChineseEngineHint").hidden, true);
+  sandbox.showAppConfirm = async () => false;
+  await choose("funasr");
+  assert.equal(page.element("#asrChineseEngine").value, "cohere");
+  assert.deepEqual(visible(), [".cohere-asr-field"]);
+  await choose("whisper");
+  assert.deepEqual(visible(), [".whisper-asr-field"]);
+});
+
+test("the unified Whisper picker prefers a local model, then a recommendation, and gates the selected model only", async () => {
+  const { page, sandbox } = startPage();
+  const models = [
+    { id: "base", label: "base", downloaded: false },
+    { id: "large-v3", label: "large-v3", recommended: true, downloaded: false }
+  ];
+  const picker = page.element("#asrModel");
+  await sandbox.refreshAsrModels(models);
+  assert.equal(picker.value, "large-v3");
+  assert.equal(page.element("#deleteAsrModelButton").hidden, true);
+  const local = startPage();
+  await local.sandbox.refreshAsrModels([{ ...models[0], downloaded: true }, models[1]]);
+  const localPicker = local.page.element("#asrModel");
+  assert.equal(localPicker.value, "base");
+  assert.equal(local.page.element("#downloadAsrButton").hidden, true);
+  localPicker.value = "large-v3";
+  local.page.listeners("#asrModel").change[0]();
+  assert.equal(local.page.element("#downloadAsrButton").hidden, false);
+  assert.equal(local.page.element("#deleteAsrModelButton").hidden, true);
+  assert.equal(local.sandbox.whisperModelReady(), false);
+  assert.match(local.sandbox.recognitionRequirement().message, /large-v3/);
+  assert.match(local.page.element("#topbarEngineLabel").textContent, /large-v3 未下载/);
+  vm.runInContext('currentJobId = "audio"; currentStage = "audio-extracted"', local.sandbox);
+  await local.sandbox.transcribeAudio();
+  assert.match(local.page.element("#taskDetail").textContent, /large-v3/);
+  await local.sandbox.refreshAsrModels([{ ...models[0], downloaded: true }, models[1]]);
+  assert.equal(localPicker.value, "large-v3");
+  localPicker.value = "base";
+  local.page.listeners("#asrModel").change[0]();
+  assert.equal(local.sandbox.whisperModelReady(), true);
+  assert.equal(local.page.element("#deleteAsrModelButton").hidden, false);
+});
+
+test("previous defaults do not displace installed models on launch or after settings arrive", async () => {
+  const savedAsrSettings = { model: "tiny", cohereModel: "cohere-2-q5_k", chineseEngine: "cohere" };
+  const status = cohereStatus();
+  status.models[0].downloaded = false;
+  const { page, sandbox } = startPage({
+    savedAsrSettings,
+    responses: {
+      "/api/asr-models": { models: [
+        { id: "tiny", label: "tiny", downloaded: false },
+        { id: "base", label: "base", downloaded: true }
+      ] },
+      "/api/crisp-asr/status": status
+    }
+  });
+  await settle();
+  const checkLocal = () => {
+    assert.equal(page.element("#asrModel").value, "base");
+    assert.equal(page.element("#cohereAsrModel").value, "cohere-2-q4_k");
+  };
+  checkLocal();
+  sandbox.applyAsrSettings(savedAsrSettings);
+  checkLocal();
+  page.element("#cohereAsrModel").value = "cohere-2-q5_k";
+  page.listeners("#cohereAsrModel").change[0]();
+  await sandbox.refreshCohereAsrStatus();
+  assert.equal(page.element("#cohereAsrModel").value, "cohere-2-q5_k");
+  assert.equal(page.element("#downloadCohereAsrButton").hidden, false);
+});
+
+test("a Cohere button click downloads the selected non-default variant, even after switching engines", async () => {
+  const status = cohereStatus({ downloaded: false, runtimeInstalled: false });
+  const { page, sandbox } = startPage({ savedAsrSettings: { chineseEngine: "cohere" },
+    responses: { "/api/crisp-asr/status": status } });
+  await settle();
+  page.element("#cohereAsrModel").value = "cohere-2-q4_k";
+  page.listeners("#cohereAsrModel").change[0]();
+  for (const engine of ["whisper", "cohere"]) {
+    page.element("#asrChineseEngine").value = engine;
+    await page.listeners("#asrChineseEngine").change[0]();
+  }
+  let prompt, requested;
+  sandbox.showAppConfirm = async opts => { prompt = opts.message; return true; };
+  sandbox.fetch = async (url, init) => {
+    if (url === "/api/crisp-asr/download") {
+      requested = JSON.parse(init.body).modelId;
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+    return { ok: true, json: async () => cohereStatus() };
+  };
+  await page.listeners("#downloadCohereAsrButton").click[0]({ type: "click" });
+  assert.equal(requested, "cohere-2-q4_k");
+  assert.match(prompt, /Q4_K/);
+  assert.equal(page.element("#cohereAsrModel").value, requested);
+  assert.equal(page.element("#downloadCohereAsrButton").hidden, true);
+  assert.equal(page.element("#deleteCohereAsrButton").hidden, false);
+  assert.match(page.element("#cohereAsrStatus").textContent, /已就绪/);
+});
+
+for (const [name, button, stop, status, endpoint, picker] of [
+  ["Cohere", "downloadCohereAsrButton", "cohereStopButton", "cohereAsrStatus", "/api/crisp-asr/download", "cohereAsrModel"],
+  ["Whisper", "downloadAsrButton", "whisperStopButton", "whisperDownloadStatus", "/api/asr-models/download", "asrModel"],
+  ["XXL", "downloadXxlEngineButton", "xxlStopButton", "xxlEngineStatus", "/api/xxl-engine/download"],
+  ["FFmpeg", "settingsInstallFfmpegButton", "ffmpegStopButton", "settingsFfmpegStatus", "/api/ffmpeg-install"],
+  ["translation", "downloadLocalLlmButton", "localLlmStopButton", "localLlmStatus", "/api/local-llm/download", "localLlmModel"]
+]) {
+  test(name + " settings and log dock share one transfer, stop and resume the same payload", async () => {
+    const responses = {
+      "/api/local-llm/status": localStatus({ downloaded: false }),
+      "/api/crisp-asr/status": cohereStatus({ downloaded: false }),
+      "/api/asr-models": { models: [{ id: "base", label: "base", downloaded: false }] },
+      "/api/xxl-engine/status": { installed: false, supported: true },
+      "/api/ffmpeg-status": { installed: false }
+    };
+    const { page, sandbox } = startPage({ responses });
+    await settle();
+    const el = id => page.element("#" + id);
+    const click = id => page.listeners("#" + id).click[0]();
+    vm.runInContext('currentJobId = "video-must-be-untouched"', sandbox);
+    let tick, finish, taskId, prompts = 0;
+    const starts = [], controls = [];
+    const progress = { phase: "download", bytes: 1024, totalBytes: 4096, percent: 25, speed: 128, retries: 2 };
+    sandbox.showAppConfirm = async () => { prompts++; return true; };
+    sandbox.setInterval = fn => { tick = fn; return 1; };
+    const reply = (data, ok = true) => ({ ok, json: async () => data });
+    sandbox.fetch = (url, init) => {
+      if (url === endpoint) {
+        starts.push(init.body);
+        taskId = init.headers["X-Task-Id"];
+        if (name === "FFmpeg") assert.equal(init.headers["X-Download-Mode"], "portable");
+        return new Promise(resolve => { finish = resolve; });
+      }
+      if (url.startsWith("/api/tasks/status")) return Promise.resolve(reply({ progress }));
+      if (url === "/api/tasks/cancel") {
+        const payload = JSON.parse(init.body);
+        controls.push(payload);
+        finish(reply({ ok: false, phase: payload.downloadAction === "pause" ? "paused" : "stopped", progress }));
+        return Promise.resolve(reply({ ok: true }));
+      }
+      return Promise.resolve(reply(responses[url] || {}));
+    };
+    const first = click(button);
+    await settle();
+    assert.equal(el(button).textContent, "暂停");
+    assert.equal(el(stop).classList.contains("hidden"), false);
+    if (picker) assert.equal(el(picker).disabled, true);
+    await tick();
+    assert.match(el(status).textContent, /25%.*1\.0 KB.*4\.0 KB.*128 B\/s/);
+    assert.equal(el("taskDownloadButton").textContent, "暂停");
+    await click("taskDownloadButton");
+    await first;
+    assert.deepEqual(controls[0], { taskId, downloadAction: "pause" });
+    assert.match(el(status).textContent, /已暂停/);
+    assert.equal(el(button).textContent, "继续");
+    assert.equal(el("taskDownloadButton").textContent, "继续");
+    assert.equal(el("progressBar").style.width, "25%");
+    const second = click(button);
+    await click("taskStopButton");
+    await second;
+    assert.deepEqual(controls[1], { taskId, downloadAction: "stop" });
+    assert.match(el(status).textContent, /已停止/);
+    const third = click("taskDownloadButton");
+    await click(button);
+    await third;
+    assert.deepEqual(controls[2], { taskId, downloadAction: "pause" });
+    const fourth = click("taskDownloadButton");
+    await click(stop);
+    await fourth;
+    assert.deepEqual(controls[3], { taskId, downloadAction: "stop" });
+    const retry = click(button);
+    finish(reply({ error: "连接超时" }, false));
+    await retry;
+    assert.equal(el(button).textContent, "重试");
+    assert.equal(el("taskDownloadButton").textContent, "重试");
+    assert.equal(prompts, name === "Whisper" ? 0 : 1);
+    assert.equal(starts.length, 5);
+    assert.equal(new Set(starts).size, 1);
+    if (picker) {
+      el(picker).value = "another-model";
+      page.listeners("#" + picker).change[0]();
+      assert.equal(el("taskDownloadButton").classList.contains("hidden"), true);
+    } else {
+      const last = click(button);
+      progress.phase = "check";
+      progress.detail = "正在校验";
+      await tick();
+      assert.equal(el("taskStopButton").classList.contains("hidden"), true);
+      assert.equal(el(stop).classList.contains("hidden"), true);
+      assert.equal(el(button).disabled, true);
+      finish(reply({ ok: true, status: { installed: true } }));
+      await last;
+      assert.equal(el("progressBar").style.width, "100%");
+    }
+  });
+}
+
+test("CUDA reports real bytes, pauses and stops independently of the open video, then retries from the dock", async () => {
+  const { page, sandbox } = startPage({ responses: {
+    "/api/cuda-status": { hasNvidiaGpu: true, cudaInstalled: false, download: { bytes: 0, totalBytes: 4096 } }
+  } });
+  await settle();
+  vm.runInContext('currentJobId = "do-not-cancel-video"', sandbox);
+  const el = id => page.element("#" + id);
+  const click = id => page.listeners("#" + id).click[0]();
+  let tick, finish, taskId, progress, starts = 0, prompts = 0;
+  sandbox.showAppConfirm = async () => { prompts++; return true; };
+  sandbox.setInterval = fn => { tick = fn; return 1; };
+  const reply = (body, ok = true) => ({ ok, json: async () => body });
+  sandbox.fetch = (url, init) => {
+    if (url === "/api/cuda-install") {
+      taskId = init.headers["X-Task-Id"];
+      starts++;
+      return new Promise(resolve => { finish = resolve; });
+    }
+    if (url.startsWith("/api/tasks/status")) return Promise.resolve(reply({ progress }));
+    if (url === "/api/tasks/cancel") {
+      const request = JSON.parse(init.body);
+      assert.equal(request.taskId, taskId);
+      assert.equal(request.jobId, undefined);
+      finish(reply({ ok: false, phase: request.cudaAction === "pause" ? "paused" : "stopped", progress }));
+      return Promise.resolve(reply({ ok: true }));
+    }
+    throw new Error(url);
+  };
+  const first = click("installCudaButton");
+  await settle();
+  assert.equal(el("progressBar").style.width, "0%");
+  progress = { source: "cuda", label: "2/3 cuBLAS", phase: "download", bytes: 1024,
+    totalBytes: 4096, speed: 128, fileBytes: 500, fileTotalBytes: 1800 };
+  await tick();
+  assert.equal(el("progressBar").style.width, "25%");
+  assert.match(el("cudaTransferInfo").textContent, /1\.0 KB.*4\.0 KB.*128 B\/s/);
+  assert.match(el("cudaTransferTitle").textContent, /cuBLAS/);
+  assert.equal(el("taskDownloadButton").textContent, "暂停");
+  await click("taskDownloadButton");
+  await first;
+  assert.equal(el("taskDownloadButton").textContent, "继续");
+  assert.match(el("taskStatus").textContent, /已暂停 25%/);
+  const second = click("taskDownloadButton");
+  await click("cudaStopButton");
+  await second;
+  assert.match(el("taskStatus").textContent, /已停止 25%/);
+  const third = click("installCudaButton");
+  finish(reply({ error: "连接超时", progress }, false));
+  await third;
+  assert.equal(el("taskDownloadButton").textContent, "重试");
+  assert.equal(el("progressBar").style.width, "25%");
+  assert.equal(el("cudaTransferNote").textContent, "连接超时");
+  const fourth = click("taskDownloadButton");
+  progress = { ...progress, bytes: 4096, phase: "install", detail: "正在安装" };
+  await tick();
+  assert.equal(el("taskStopButton").classList.contains("hidden"), true);
+  assert.equal(el("installCudaButton").disabled, true);
+  finish(reply({ ok: true, status: { hasNvidiaGpu: true, cudaInstalled: true, cudaRuntimeReady: true } }));
+  await fourth;
+  assert.equal(el("taskStatus").textContent, "已就绪");
+  assert.equal(el("installCudaButton").textContent, "已安装");
+  assert.equal(el("progressBar").style.width, "100%");
+  assert.equal(starts, 4);
+  assert.equal(prompts, 1);
+});
+
+test("CUDA recognizes a saved download after reopening and confirms before installing cached files", async () => {
+  const { page, sandbox } = startPage({ responses: {
+    "/api/cuda-status": { hasNvidiaGpu: true, cudaInstalled: false, download: { bytes: 4096, totalBytes: 4096 } }
+  } });
+  await settle();
+  assert.equal(page.element("#installCudaButton").textContent, "校验并安装");
+  let prompt;
+  sandbox.showAppConfirm = async opts => { prompt = opts; return false; };
+  await page.listeners("#headerInstallCudaButton").click[0]();
+  assert.match(prompt.message, /校验缓存/);
+  assert.equal(vm.runInContext("installingCuda", sandbox), false);
 });
 
 test("Whisper download starts without CUDA, shows inline progress, and ignores late polls", async () => {
   const { page, sandbox } = startPage();
   const button = page.element("#downloadAsrButton");
-  const picker = page.element("#downloadAsrModel");
+  await sandbox.refreshAsrModels([{ id: "base", label: "base", downloaded: false }]);
+  const picker = page.element("#asrModel");
   const status = page.element("#whisperDownloadStatus");
   const click = page.listeners("#downloadAsrButton").click[0];
   picker.value = "base";
@@ -376,42 +825,46 @@ test("Whisper download starts without CUDA, shows inline progress, and ignores l
     return new Promise(() => {});
   };
   const download = click();
-  assert.equal(button.disabled, true);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "暂停");
   assert.equal(picker.disabled, true);
   assert.match(status.textContent, /base.*准备/);
-  await click();
   assert.equal(requests, 1);
   const poll = tick();
   const response = { ok: true, json: async () => ({ progress: { bytes: 1024, totalBytes: 4096, percent: 25 } }) };
   delayedPoll(response);
   await poll;
-  assert.match(button.textContent, /25%/);
+  assert.match(status.textContent, /25%/);
   assert.match(status.textContent, /1\.0 KB.*4\.0 KB/);
   const late = tick();
   const reply = delayedPoll;
-  finish({ ok: true, json: async () => ({ ok: true, model: "base", models: [
+  finish({ ok: true, json: async () => ({ ok: true, model: "base", retryCount: 3, models: [
     { id: "base", label: "base", downloaded: true }, { id: "tiny", label: "tiny", downloaded: false }
   ] }) });
   await download;
   reply(response);
   await late;
   assert.match(status.textContent, /base.*已下载/);
+  assert.match(status.textContent, /自动重试 3 次后校验通过/);
   assert.equal(page.element("#asrModel").value, "base");
-  assert.equal(button.disabled, false);
+  assert.equal(button.hidden, true);
+  assert.equal(page.element("#deleteAsrModelButton").hidden, false);
+  assert.equal(page.element("#deleteAsrModelButton").disabled, false);
   assert.equal(button.textContent, "下载");
   assert.equal(picker.disabled, false);
 });
 
 test("Whisper download failures and cancellations both re-enable retry next to the picker", async () => {
   const { page, sandbox } = startPage();
-  const picker = page.element("#downloadAsrModel");
+  await sandbox.refreshAsrModels([{ id: "base", label: "base", downloaded: false }]);
+  const picker = page.element("#asrModel");
   const button = page.element("#downloadAsrButton");
   const status = page.element("#whisperDownloadStatus");
   const click = page.listeners("#downloadAsrButton").click[0];
   picker.value = "base";
   sandbox.fetch = async () => ({ ok: false, json: async () => ({ error: "SSLError" }) });
   await click();
-  assert.match(status.textContent, /base.*下载失败.*SSLError/);
+  assert.match(status.textContent, /下载失败.*base.*SSLError/);
   assert.equal(button.disabled, false);
   assert.equal(button.textContent, "重试");
   sandbox.fetch = async () => { throw Object.assign(new Error("cancel"), { name: "AbortError" }); };
@@ -419,7 +872,7 @@ test("Whisper download failures and cancellations both re-enable retry next to t
   assert.match(status.textContent, /已停止/);
   assert.equal(button.disabled, false);
   assert.equal(picker.disabled, false);
-  page.listeners("#downloadAsrModel").change[0]();
+  page.listeners("#asrModel").change[0]();
   assert.equal(status.textContent, "");
   assert.equal(button.textContent, "下载");
 });

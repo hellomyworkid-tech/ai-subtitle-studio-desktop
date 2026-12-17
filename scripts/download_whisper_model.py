@@ -1,12 +1,15 @@
 import argparse
+import errno
 import hashlib
 import http.client
-import urllib.parse
 import json
 import os
+import re
+import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -15,7 +18,9 @@ REQUIRED_FILES = ["model.bin", "config.json", "tokenizer.json"]
 OPTIONAL_FILES = ["vocabulary.txt", "vocabulary.json", "vocab.json", "preprocessor_config.json", "generation_config.json"]
 # MLX weights for the Apple Silicon backend (mlx-community/whisper-<name>-mlx).
 MLX_REQUIRED_FILES = ["config.json", "weights.npz"]
-CHUNK_SIZE = 1024 * 1024
+# A TLS read can fail after consuming part of its buffer. Commit smaller
+# blocks so a reconnect loses less than 64 KiB, even on a slow link.
+CHUNK_SIZE = 64 * 1024
 REQUEST_TIMEOUT = 45
 MAX_METADATA_RETRIES = 4
 MAX_STALLED_ATTEMPTS = 3
@@ -101,16 +106,50 @@ def resolve_hf_endpoint(repo_id: str) -> str:
     return candidate_hf_endpoints()[0]
 
 
-def matches_lfs_hash(file, sibling):
+def matches_file_hash(file, sibling):
     lfs = getattr(sibling, "lfs", None)
     digest = lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)
-    if not digest:
-        return True
-    hasher = hashlib.sha256()
+    if digest:
+        hasher = hashlib.sha256()
+    else:
+        # Non-LFS files use a Git blob ID, not the CDN response ETag.
+        digest = getattr(sibling, "blob_id", None)
+        if lfs or not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", digest):
+            return True  # Some mirrors only provide the file size.
+        hasher = hashlib.sha1(f"blob {file.stat().st_size}\0".encode("ascii"), usedforsecurity=False)
     with file.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             hasher.update(chunk)
     return hasher.hexdigest() == digest.lower()
+
+
+def download_issue(exc):
+    """Return a safe diagnostic and whether reconnecting can help."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"下载站返回 HTTP {exc.code}", exc.code in (408, 429) or 500 <= exc.code < 600
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        return "下载站证书验证失败，请检查系统时间和网络证书", False
+    if isinstance(cause, ssl.SSLError):
+        return "TLS 数据传输中断", True
+    if isinstance(cause, TimeoutError):
+        return "连接超时", True
+    if isinstance(cause, PermissionError):
+        return "没有写入权限，请检查模型目录", False
+    if getattr(cause, "errno", None) == errno.ENOSPC:
+        return "磁盘空间不足，请清理后重试", False
+    if isinstance(cause, (http.client.IncompleteRead, EOFError)):
+        return "下载站提前结束了传输", True
+    return "下载连接中断", True
+
+
+def valid_range(response, offset, size):
+    # Never append a different range, even if the server returns HTTP 206.
+    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+    if not match:
+        return False
+    start, end, total = map(int, match.groups())
+    return start == offset and start <= end < total and total == size
 
 
 def main() -> int:
@@ -204,11 +243,14 @@ def main() -> int:
 
     sizes = {name: int(getattr(siblings[name], "size", 0) or 0) for name in files}
     total_size = sum(sizes.values())
-    if total_size <= 0:
+    if any(size <= 0 for size in sizes.values()):
         print(json.dumps({"ok": False, "error": "Could not determine model file sizes."}, ensure_ascii=False), file=sys.stderr)
         return 45
 
-    completed_bytes = sum(existing_size(local_dir / name, sizes[name]) for name in files)
+    complete = {name for name in files
+                if existing_size(local_dir / name, sizes[name]) and matches_file_hash(local_dir / name, siblings[name])}
+    completed_bytes = sum(sizes[name] for name in complete)
+    retry_count = 0
     started_at = time.monotonic()
     last_report_at = 0.0
     last_report_bytes = completed_bytes
@@ -217,7 +259,7 @@ def main() -> int:
     for index, name in enumerate(files, start=1):
         expected_size = sizes[name]
         target = local_dir / name
-        if target.exists() and target.stat().st_size == expected_size and matches_lfs_hash(target, siblings[name]):
+        if name in complete:
             report_progress(args.model, name, index, len(files), completed_bytes, total_size, expected_size, expected_size, 0)
             continue
 
@@ -231,6 +273,7 @@ def main() -> int:
         # Count consecutive failures without new bytes, not successful resumes.
         high_water = offset
         stalled = 0
+        last_retry_notice = None
         etag = None
         while True:
             offset = part.stat().st_size if part.exists() else 0
@@ -238,14 +281,18 @@ def main() -> int:
                 break
 
             url = f"{endpoint}/{repo_id}/resolve/main/{name}"
-            headers = {"User-Agent": "AI-Subtitle-Studio/0.1"}
+            headers = {"User-Agent": "AI-Subtitle-Studio/0.1", "Accept-Encoding": "identity"}
             if offset:
                 headers["Range"] = f"bytes={offset}-"
 
             try:
                 request = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                    if offset and response.status != 206:
+                    if response.status == 206:
+                        if not valid_range(response, offset, expected_size):
+                            print(json.dumps({"ok": False, "error": f"{name} 续传位置与下载站返回的范围不符，已保留下载进度，请稍后重试。"}, ensure_ascii=False), file=sys.stderr)
+                            return 46
+                    elif offset:
                         # A server ignoring Range returned the entire file.
                         offset = 0
                     file_bytes = offset
@@ -257,11 +304,13 @@ def main() -> int:
                                 break
                             output.write(chunk)
                             file_bytes += len(chunk)
+                            if file_bytes > expected_size:
+                                break
                             current_total = completed_bytes + file_bytes
                             now = time.monotonic()
                             elapsed = max(0.001, now - last_report_at) if last_report_at else max(0.001, now - started_at)
                             speed = (current_total - last_report_bytes) / elapsed
-                            if now - last_report_at >= 0.5 or current_total >= total_size:
+                            if now - last_report_at >= 0.5 and file_bytes < expected_size:
                                 report_progress(args.model, name, index, len(files), current_total, total_size, file_bytes, expected_size, speed)
                                 last_report_at = now
                                 last_report_bytes = current_total
@@ -270,14 +319,25 @@ def main() -> int:
                 break
             except (urllib.error.URLError, OSError, http.client.IncompleteRead, EOFError) as exc:
                 saved = part.stat().st_size if part.exists() else 0
+                reason, retryable = download_issue(exc)
+                if not retryable:
+                    print(json.dumps({"ok": False, "error": f"{name} {reason}。"}, ensure_ascii=False), file=sys.stderr)
+                    return 46
                 stalled = 0 if saved > high_water else stalled + 1
                 high_water = max(high_water, saved)
                 if stalled >= MAX_STALLED_ATTEMPTS:
-                    error = f"{name} 连续 {stalled} 次未收到新数据（{type(exc).__name__}），请检查网络后点击重试。"
+                    error = f"{name} {reason}，连续 {stalled} 次未收到新数据，已保留进度。请检查网络后点击重试。"
                     print(json.dumps({"ok": False, "error": error}, ensure_ascii=False), file=sys.stderr)
                     return 46
-                print(f"正在重试 {name}，断点 {saved} 字节（{type(exc).__name__}）", file=sys.stderr, flush=True)
-                time.sleep(2 ** (1 + stalled))
+                retry_count += 1
+                now = time.monotonic()
+                if last_retry_notice is None or stalled or now - last_retry_notice >= 30:
+                    position = f"从 {saved / 1048576:.1f} MB 处自动续传" if saved else "自动重试"
+                    print(f"{name} {reason}，正在{position}。", file=sys.stderr, flush=True)
+                    last_retry_notice = now
+                # Resume promptly after a productive transfer. Back off only
+                # when the download is making no progress.
+                time.sleep(2 ** stalled if stalled else 0.5)
 
         if part.stat().st_size != expected_size:
             print(
@@ -291,9 +351,10 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 47
-        if not matches_lfs_hash(part, siblings[name]):
+        if not matches_file_hash(part, siblings[name]):
             part.unlink(missing_ok=True)
-            print(json.dumps({"ok": False, "error": f"SHA-256 mismatch for {name}"}), file=sys.stderr)
+            algorithm = "SHA-256" if getattr(siblings[name], "lfs", None) else "Git"
+            print(json.dumps({"ok": False, "error": f"{name} {algorithm} 校验失败，请重新下载。"}, ensure_ascii=False), file=sys.stderr)
             return 47
         part.replace(target)
         if etag:
@@ -311,7 +372,8 @@ def main() -> int:
         "etags": etags,
     }
     (local_dir / "download-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({"ok": True, "model": args.model, "localDir": str(local_dir), "totalBytes": total_size}, ensure_ascii=False))
+    print(json.dumps({"ok": True, "model": args.model, "localDir": str(local_dir),
+                      "totalBytes": total_size, "retryCount": retry_count}, ensure_ascii=False))
     return 0
 
 

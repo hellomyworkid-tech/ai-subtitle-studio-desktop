@@ -92,6 +92,7 @@ const taskDetail = document.querySelector("#taskDetail");
 const taskStatus = document.querySelector("#taskStatus");
 const progressBar = document.querySelector("#progressBar");
 const taskStopButton = document.querySelector("#taskStopButton");
+const taskDownloadButton = document.querySelector("#taskDownloadButton");
 const taskResumeButton = document.querySelector("#taskResumeButton");
 const taskRestartButton = document.querySelector("#taskRestartButton");
 // Set when a resumable step starts; called as resumeAction(restart) by the
@@ -109,6 +110,8 @@ function setTaskControl(mode) {
     }
   };
   show(taskStopButton, mode === "stop");
+  show(taskDownloadButton, false);
+  dockDownload = null;
   show(taskResumeButton, mode === "resume");
   show(taskRestartButton, mode === "resume");
   if (taskStopButton) taskStopButton.disabled = false;
@@ -183,6 +186,10 @@ const asrChineseEngine = document.querySelector("#asrChineseEngine");
 const asrChineseEngineHint = document.querySelector("#asrChineseEngineHint");
 const cohereRetryWindows = document.querySelector("#cohereRetryWindows");
 const cohereAsrModel = document.querySelector("#cohereAsrModel");
+const refreshCohereAsrButton = document.querySelector("#refreshCohereAsrButton");
+const funAsrAutoHint = document.querySelector("#funAsrAutoHint");
+const asrDeviceField = document.querySelector("#asrDeviceField");
+const xxlEngineAction = document.querySelector("#xxlEngineAction");
 const downloadCohereAsrButton = document.querySelector("#downloadCohereAsrButton");
 const deleteCohereAsrButton = document.querySelector("#deleteCohereAsrButton");
 const cohereAsrStatus = document.querySelector("#cohereAsrStatus");
@@ -207,7 +214,6 @@ const installDenoiseButton = document.querySelector("#installDenoiseButton");
 const xxlEngineStatus = document.querySelector("#xxlEngineStatus");
 const downloadXxlEngineButton = document.querySelector("#downloadXxlEngineButton");
 const xxlEngineMissingHint = document.querySelector("#xxlEngineMissingHint");
-const downloadAsrModel = document.querySelector("#downloadAsrModel");
 const downloadAsrButton = document.querySelector("#downloadAsrButton");
 const whisperDownloadStatus = document.querySelector("#whisperDownloadStatus");
 const deleteAsrModelButton = document.querySelector("#deleteAsrModelButton");
@@ -216,6 +222,13 @@ const asrModelStatus = document.querySelector("#asrModelStatus");
 const cudaStatus = document.querySelector("#cudaStatus");
 const checkCudaButton = document.querySelector("#checkCudaButton");
 const installCudaButton = document.querySelector("#installCudaButton");
+const cudaStopButton = document.querySelector("#cudaStopButton");
+const cudaTransfer = document.querySelector("#cudaTransfer");
+const cudaTransferTitle = document.querySelector("#cudaTransferTitle");
+const cudaTransferPercent = document.querySelector("#cudaTransferPercent");
+const cudaTransferBar = document.querySelector("#cudaTransferBar");
+const cudaTransferInfo = document.querySelector("#cudaTransferInfo");
+const cudaTransferNote = document.querySelector("#cudaTransferNote");
 const settingsFfmpegStatus = document.querySelector("#settingsFfmpegStatus");
 const settingsCheckFfmpegButton = document.querySelector("#settingsCheckFfmpegButton");
 const settingsInstallFfmpegButton = document.querySelector("#settingsInstallFfmpegButton");
@@ -324,6 +337,13 @@ const themeToggleButton = document.querySelector("#themeToggleButton");
 const themeToggleLabel = document.querySelector("#themeToggleLabel");
 const railLogToggle = document.querySelector("#railLogToggle");
 const envHealthButton = document.querySelector("#envHealthButton");
+const runtimeSummary = document.querySelector("#runtimeSummary");
+const runtimeAsrHint = document.querySelector("#runtimeAsrHint");
+const runtimeAsrMessage = document.querySelector("#runtimeAsrMessage");
+const runtimeAsrAction = document.querySelector("#runtimeAsrAction");
+const stepEnvironment = document.querySelector("#stepEnvironment");
+const stepEnvironmentMessage = document.querySelector("#stepEnvironmentMessage");
+const stepEnvironmentAction = document.querySelector("#stepEnvironmentAction");
 const studioPreviewMeta = document.querySelector("#studioPreviewMeta");
 const studioPreviewStage = document.querySelector("#studioPreviewStage");
 const studioPreviewRes = document.querySelector("#studioPreviewRes");
@@ -409,7 +429,18 @@ let currentExportFile = null;
 let currentSubtitleSegments = [];
 // File names alone cannot distinguish a late response after A -> B -> A.
 let subtitleLoadSequence = 0;
+let ffmpegState = "checking";
+let ffmpegProbe = 0;
 let latestCudaStatus = null;
+let checkingCuda = true;
+let installingCuda = false;
+let currentDownload = null;
+let dockDownload = null;
+const interruptedDownloads = new Map();
+const downloadStops = new Map();
+let cudaTransferState = { phase: "idle" };
+let cudaControlPending = false;
+let cudaInstallPromise = null;
 let activeWorkflowStep = "import";
 let stageWorkbench = null;
 let audioStage = null;
@@ -426,8 +457,13 @@ let batchCurrentTaskId = "";
 let batchStopRequested = false;
 let batchSelectedIndex = -1;
 let activeTaskJobId = "";
-let denoiseInstalled = false;
-let downloadedAsrModelCount = 0;
+let denoiseInstalled = null;
+let whisperModels = null;
+let preferredWhisperId = "";
+let whisperModelBusy = false;
+let whisperListRequest = 0;
+let lastAsrEngine = "whisper";
+let asrModelCheckFailed = false;
 let utilityProgressTimer = null;
 let taskLogPollTimer = null;
 let taskLogPollFailures = 0;
@@ -568,16 +604,11 @@ const startupServerCheck = checkServer();
 // Opened subtitle files use the persisted target language and style.
 const startupSettingsReady = Promise.allSettled([startupModelSettings, startupAppSettings, startupServerCheck]);
 loadRecentJobs();
-const startupAsrRefresh = refreshAsrModels();
+refreshAsrModels();
 refreshCohereAsrStatus();
 refreshLocalLlmStatus();
 refreshDenoiseStatus();
 refreshCudaStatus();
-// Run startup checks only after both async probes settle, so slow machines
-// don't get false "install FFmpeg / download a model" warnings.
-Promise.allSettled([startupServerCheck, startupAsrRefresh]).then(([ffmpegCheck]) => {
-  runStartupChecks(ffmpegCheck.status === "fulfilled" ? ffmpegCheck.value : null);
-});
 // Subtitle files opened with the app (Finder "Open With", double-click, a
 // file on the command line): listen first, then take the early arrivals.
 if (window.subtitleBridge?.onOpenSubtitleFiles) {
@@ -825,9 +856,9 @@ openExportFolderButton.addEventListener("click", () => openOutputFolder("exports
 closeExportButton.addEventListener("click", closeExportPanel);
 exportBackdrop.addEventListener("click", closeExportPanel);
 checkFfmpegButton.addEventListener("click", refreshFfmpegStatus);
-installFfmpegButton.addEventListener("click", installFfmpeg);
+bindDownload(installFfmpegButton, "headerFfmpegStopButton", installFfmpeg);
 settingsCheckFfmpegButton.addEventListener("click", refreshFfmpegStatus);
-settingsInstallFfmpegButton.addEventListener("click", installFfmpeg);
+bindDownload(settingsInstallFfmpegButton, "ffmpegStopButton", installFfmpeg);
 subtitleMode.addEventListener("change", () => {
   saveExportSettings();
   renderResultFiles();
@@ -852,6 +883,10 @@ subtitleDownloadSelect.addEventListener("change", () => {
 subtitleDownloadButton.addEventListener("click", refreshSubtitleBeforeDownload);
 batchDownloadButton?.addEventListener("click", downloadBatchSubtitles);
 taskStopButton.addEventListener("click", stopCurrentTask);
+taskDownloadButton.addEventListener("click", downloadPrimaryAction);
+const headerCudaStopButton = document.querySelector("#headerCudaStopButton");
+headerCudaStopButton.addEventListener("click", () => interruptCuda("stop"));
+cudaStopButton.addEventListener("click", () => interruptCuda("stop"));
 taskResumeButton.addEventListener("click", () => {
   const action = resumeAction;
   if (action) {
@@ -947,7 +982,9 @@ function setSettingsTab(tab) {
     page.classList.toggle("hidden", page.dataset.settingsPage !== tab);
   }
   if (tab === "runtime") {
-    refreshFfmpegStatus();
+    settingsPanel.querySelector(".settings-body").scrollTop = 0;
+    if (ffmpegState !== "installing") refreshFfmpegStatus();
+    if (!checkingCuda && !installingCuda) refreshCudaStatus();
   }
 }
 
@@ -1063,7 +1100,7 @@ function setupStageWorkbench() {
   sideSettingsScroll = document.createElement("div");
   sideSettingsScroll.className = "side-settings-scroll";
   sideSettingsPanel.append(sideSettingsScroll);
-  inspectPanel.insertBefore(sideSettingsPanel, nextButton);
+  inspectPanel.insertBefore(sideSettingsPanel, stepEnvironment);
 
   asrSettingsBlock = document.querySelector('[data-settings-page="asr"] .settings-block');
   if (asrSettingsBlock) {
@@ -1272,6 +1309,7 @@ function updateWorkflowChrome() {
 }
 
 function updateActionButtons() {
+  renderEnvironment();
   if (batchMode) {
     updateBatchActionButtons();
     return;
@@ -1353,16 +1391,19 @@ function updateAudioStage() {
   if (method) {
     const settings = getAsrSettings();
     const parts = ["FFmpeg WAV 16k"];
-    if (settings.denoiseMode === "mdx-net") {
-      parts.push("MDX-Net");
-    }
-    if (settings.vadFilter === "on") {
-      parts.push(`VAD ${settings.vadSilenceMs}ms / ${settings.vadThreshold}`);
+    if (usesWhisper()) {
+      if (settings.denoiseMode === "mdx-net") parts.push("MDX-Net");
+      parts.push(settings.vadFilter === "on" ? `VAD ${settings.vadSilenceMs}ms / ${settings.vadThreshold}` : "VAD 关闭");
+      parts.push(settings.wordTimestamps === "on" ? "单字时间戳" : "原始时间戳");
     } else {
-      parts.push("VAD \u5173\u95ed");
+      parts.push(isCohereAsrSelectedAndSupported() ? "Cohere Transcribe 2.0" : "FunASR Paraformer-zh");
     }
-    parts.push(settings.wordTimestamps === "on" ? "\u5355\u5b57\u65f6\u95f4\u6233" : "\u539f\u59cb\u65f6\u95f4\u6233");
     method.textContent = parts.join(" + ");
+  }
+  if (ffmpegState !== "ready" && needsAudioExtraction()) {
+    state.textContent = ffmpegState === "missing" ? "待安装" : ffmpegState === "error" ? "检测失败" : "准备中";
+    status.textContent = runtimeStatus.textContent;
+    return;
   }
   if (batchMode) {
     const recognized = batchItems.filter((item) => itemRecognized(item)).length;
@@ -1392,6 +1433,7 @@ function updateAudioStage() {
 }
 
 function beginTask(jobId = currentJobId, { continueLog = false, onProgress } = {}) {
+  taskDetail.title = "";
   activeTaskController = new AbortController();
   activeTaskId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   activeTaskJobId = jobId || "";
@@ -1428,6 +1470,7 @@ function getActiveTaskDisplayName() {
 function beginUtilityProgress(title, detail, startPercent = 12, maxPercent = 88, onProgress) {
   clearUtilityProgress();
   const controller = beginTask("", { onProgress });
+  updateActionButtons();
   queueEmpty.classList.add("hidden");
   taskRow.classList.remove("hidden");
   taskName.textContent = title;
@@ -1553,6 +1596,8 @@ function startTaskLogPolling(onProgress) {
         renderTaskLogs();
       }
       if (result.progress) onProgress?.(result.progress);
+      // Transfers own the dock until the original POST settles.
+      if (installingCuda || currentDownload) return;
       // In batch mode the status/detail/progress are driven by the batch loop
       // (setStep). Let the poll only refresh the rolling log box here.
       if (batchMode) {
@@ -1560,20 +1605,6 @@ function startTaskLogPolling(onProgress) {
       }
       if (result.progress?.detail) {
         taskDetail.textContent = result.progress.detail;
-        // Mirror the real download/extract progress into the settings row
-        // while an XXL engine download is running.
-        if (localLlmDownloadInProgress && localLlmStatus) {
-          localLlmStatus.textContent = String(result.progress.detail || "");
-        }
-        if (typeof cohereAsrDownloadInProgress !== "undefined" && cohereAsrDownloadInProgress && typeof cohereAsrStatus !== "undefined" && cohereAsrStatus) {
-          cohereAsrStatus.textContent = String(result.progress.detail || "");
-        }
-        if (xxlDownloadInProgress && typeof result.progress.percent === "number") {
-          const pct = Math.round(result.progress.percent);
-          xxlEngineStatus.textContent = pct >= 96
-            ? "XXL 引擎：正在解压/验证…"
-            : `XXL 引擎：下载中 ${pct}%`;
-        }
         const detailText = String(result.progress.detail || "");
         if (/^Translation:/i.test(detailText)) {
           taskStatus.textContent = text.translating;
@@ -1669,6 +1700,8 @@ function isAbortError(error) {
 }
 
 async function stopCurrentTask() {
+  if (currentDownload) return interruptDownload("stop");
+  if (installingCuda) return interruptCuda("stop");
   if (batchActive) {
     return stopBatch();
   }
@@ -1725,7 +1758,7 @@ async function confirmStopActiveTask() {
     return false;
   }
   await stopCurrentTask();
-  return true;
+  return !installingCuda && !currentDownload;
 }
 
 // ---------------------------------------------------------------------------
@@ -2207,20 +2240,19 @@ async function runBatchRecognize({ restart = false } = {}) {
   if (batchActive) {
     return;
   }
+  if (batchNeedsExtraction(restart) && needsFfmpegSetup()) return;
   // Same pre-flight as the single-file recognize button, run once up front so a
   // missing model / bad CUDA fails fast with guidance instead of erroring on
   // every file (e.g. "Whisper model tiny is not downloaded yet").
   // FunASR only handles Chinese: with an explicit non-zh language the server
   // routes to Whisper anyway, so the Whisper model/CUDA gates must still run.
-  const usingFunAsr =
-    Boolean(asrChineseEngine && asrChineseEngine.value === "funasr") &&
-    ["auto", "zh"].includes(asrLanguage.value || "auto");
+  const usingFunAsr = activeAsrEngine() === "funasr";
   const usingCohere = isCohereAsrSelectedAndSupported();
-  if (!usingFunAsr && !usingCohere && (!asrModel.value || downloadedAsrModelCount === 0)) {
+  if (!usingFunAsr && !usingCohere && !whisperModelReady()) {
     setWorkflowView("transcribe", { skipScroll: true });
     taskStatus.textContent = "无法批量识别";
-    taskDetail.textContent = "未检测到已下载的 Whisper 模型，请先在右侧“识别字幕”设置里下载模型，或切换到 Cohere / FunASR。";
-    downloadAsrModel?.focus?.();
+    taskDetail.textContent = whisperModelProblem();
+    asrModel.focus();
     return;
   }
   if (!usingFunAsr && !usingCohere && !(await validateCudaSelection())) {
@@ -2243,6 +2275,7 @@ async function runBatchRecognize({ restart = false } = {}) {
         missingModel: !selectedCohere?.downloaded
       });
       if (!downloaded) {
+        if (dockDownload) return;
         taskStatus.textContent = "无法批量识别";
         taskDetail.textContent = "Cohere 识别需要先下载引擎和语音模型，已取消。";
         return;
@@ -2255,18 +2288,19 @@ async function runBatchRecognize({ restart = false } = {}) {
     if (xxlEngineNeedsDownload(xxlStatus)) {
       const downloaded = await ensureXxlEngineForTranscribe();
       if (!downloaded) {
+        if (dockDownload) return;
         taskStatus.textContent = "无法批量识别";
         taskDetail.textContent = "Whisper 识别需要 XXL 引擎，已取消。";
         return;
       }
     }
   }
-  if (!usingCohere && !(await validateDenoiseSelection())) {
+  if (!usingFunAsr && !usingCohere && !(await validateDenoiseSelection())) {
     taskStatus.textContent = "无法批量识别";
     return;
   }
   resumeAction = (again) => runBatchRecognize({ restart: Boolean(again) });
-  const asrConfig = { ...getAsrSettings(), targetLanguage: targetLanguage.value || "zh-CN" };
+  const asrConfig = recognitionSettings();
   return runBatchLoop({
     stepName: "识别",
     restart,
@@ -2396,7 +2430,7 @@ async function runBatchTranslate({ restart = false } = {}) {
 
 // Step 4 — hard-burn export for every file using the current export settings.
 function runBatchExport({ restart = false } = {}) {
-  if (batchActive) {
+  if (batchActive || needsFfmpegSetup()) {
     return Promise.resolve();
   }
   resumeAction = (again) => runBatchExport({ restart: Boolean(again) });
@@ -2488,11 +2522,18 @@ for (const element of [
   asrDiarizeDevice
 ].filter(Boolean)) {
   element.addEventListener("change", () => {
+    if (element === asrModel) {
+      forgetDownload(downloadAsrButton);
+      preferredWhisperId = asrModel.value;
+      resetDeleteAsrConfirm();
+      resetWhisperDownloadStatus();
+      updateAsrSelectionStatus();
+    }
+    if (element === asrLanguage) updateAsrEngineUi();
     saveAsrSettings();
     updateAudioStage();
     updateDenoiseUi();
     updateDiarizationEngineUi();
-    updateAsrSelectionStatus();
   });
 }
 
@@ -2523,66 +2564,57 @@ function updateDiarizationEngineUi() {
   }
 }
 
-function updateChineseEngineHint() {
-  if (!asrChineseEngine) {
-    return;
+function updateAsrEngineUi() {
+  const selected = normalizeAsrChineseEngine(asrChineseEngine.value);
+  const engine = activeAsrEngine();
+  lastAsrEngine = selected;
+  for (const name of ["whisper", "cohere", "funasr"]) {
+    for (const field of document.querySelectorAll("." + name + "-asr-field")) {
+      field.classList.toggle("hidden", name !== engine);
+    }
   }
-  const engine = normalizeAsrChineseEngine(asrChineseEngine.value);
-  const cohere = engine === "cohere";
-  if (asrChineseEngineHint) {
-    asrChineseEngineHint.hidden = engine !== "funasr";
-  }
-  for (const field of document.querySelectorAll(".cohere-asr-field")) {
-    field.classList.toggle("hidden", !cohere);
-  }
-  for (const field of document.querySelectorAll(".whisper-asr-field")) {
-    field.classList.toggle("hidden", cohere);
-  }
-  if (asrModelStatus) {
-    asrModelStatus.classList.toggle("hidden", cohere);
-  }
-  const xxlRow = document.querySelector("#xxlEngineAction");
-  if (xxlRow) {
-    xxlRow.classList.toggle("hidden", cohere);
-  }
-  if (cohere) {
-    renderCohereAsrStatus();
-  }
+  asrChineseEngineHint.hidden = selected === engine;
+  asrChineseEngineHint.textContent = selected === engine ? ""
+    : (selected === "funasr" ? "FunASR 仅支持中文" : "Cohere 不支持所选语言") + "，本次将使用 Whisper 识别。";
+  funAsrAutoHint.hidden = asrLanguage.value !== "auto";
+  asrDeviceField.classList.toggle("hidden", engine === "funasr");
+  // Cohere selects Vulkan or Metal automatically and can be forced to CPU.
+  const cudaOption = asrDevice.querySelector('option[value="cuda"]');
+  cudaOption.hidden = cudaOption.disabled = engine === "cohere" || latestCudaStatus?.supported === false;
+  if (cudaOption.disabled && asrDevice.value === "cuda") asrDevice.value = "auto";
+  if (engine === "cohere") renderCohereAsrStatus();
   updateDenoiseUi();
+  updateXxlEngineHint();
+  updateAudioStage();
 }
 
-if (asrChineseEngine) {
-  asrChineseEngine.addEventListener("change", async () => {
-    if (asrChineseEngine.value === "funasr") {
-      const confirmed = await showAppConfirm({
-        title: "启用 FunASR Paraformer（中文）",
-        message: "该引擎仅适用于纯中文素材，能明显提升纯中文识别准确度。",
-        detail: "· 中英混说（台词夹英文）会识别出错，请改用 Whisper。\n· 日语/英语/韩语素材会自动改用 Whisper。\n· 首次使用需下载约 1GB 模型。",
-        primaryText: "使用 FunASR",
-        secondaryText: "取消",
-        tone: "warning"
-      });
-      if (!confirmed) {
-        asrChineseEngine.value = "whisper";
-      }
-    }
-    updateChineseEngineHint();
-    saveAsrSettings();
-    updateAsrSelectionStatus();
-    updateXxlEngineHint();
-    if (asrChineseEngine.value === "cohere" && !latestCohereAsrStatus) {
-      refreshCohereAsrStatus();
-    }
-  });
-}
+asrChineseEngine.addEventListener("change", async () => {
+  if (asrChineseEngine.value === "funasr") {
+    const confirmed = await showAppConfirm({
+      title: "使用 FunASR 识别中文",
+      message: "首次识别中文时会自动下载 Paraformer-zh 和配套模型，约 1 GB。",
+      detail: "中英混说建议使用 Whisper。选择其他源语言时，程序会改用 Whisper。",
+      primaryText: "使用 FunASR",
+      secondaryText: "取消",
+      tone: "warning"
+    });
+    if (!confirmed) asrChineseEngine.value = lastAsrEngine;
+  }
+  resetDeleteAsrConfirm();
+  updateAsrEngineUi();
+  saveAsrSettings();
+  if (asrChineseEngine.value === "cohere" && !latestCohereAsrStatus) refreshCohereAsrStatus();
+});
 
 cohereRetryWindows?.addEventListener("change", saveAsrSettings);
 cohereAsrModel?.addEventListener("change", () => {
+  forgetDownload(downloadCohereAsrButton);
   savedCohereAsrModelId = cohereAsrModel.value;
   renderCohereAsrStatus();
   saveAsrSettings();
 });
-downloadCohereAsrButton?.addEventListener("click", downloadCohereAsr);
+refreshCohereAsrButton.addEventListener("click", refreshCohereAsrStatus);
+bindDownload(downloadCohereAsrButton, "cohereStopButton", downloadCohereAsr);
 deleteCohereAsrButton?.addEventListener("click", deleteCohereAsr);
 
 asrDevice.addEventListener("change", async () => {
@@ -2599,15 +2631,14 @@ refreshAsrModelsButton.addEventListener("click", () => {
   resetWhisperDownloadStatus();
   return refreshAsrModels();
 });
-downloadAsrButton.addEventListener("click", downloadSelectedAsrModel);
-downloadAsrModel.addEventListener("change", resetWhisperDownloadStatus);
+bindDownload(downloadAsrButton, "whisperStopButton", downloadSelectedAsrModel);
 deleteAsrModelButton.addEventListener("click", deleteSelectedAsrModel);
 installDenoiseButton.addEventListener("click", installDenoiseDependency);
-downloadXxlEngineButton.addEventListener("click", downloadXxlEngine);
+bindDownload(downloadXxlEngineButton, "xxlStopButton", downloadXxlEngine);
 checkCudaButton.addEventListener("click", refreshCudaStatus);
 headerCheckCudaButton.addEventListener("click", refreshCudaStatus);
-installCudaButton.addEventListener("click", installCudaToolkit);
-headerInstallCudaButton.addEventListener("click", installCudaToolkit);
+installCudaButton.addEventListener("click", cudaPrimaryAction);
+headerInstallCudaButton.addEventListener("click", cudaPrimaryAction);
 
 llmProvider.addEventListener("change", () => {
   const next = llmProvider.value;
@@ -2621,11 +2652,12 @@ llmProvider.addEventListener("change", () => {
 });
 
 localLlmModel?.addEventListener("change", () => {
+  forgetDownload(downloadLocalLlmButton);
   renderLocalLlmStatus();
   scheduleModelSettingsSave();
   updateLlmConfigAlert();
 });
-downloadLocalLlmButton?.addEventListener("click", downloadLocalLlm);
+bindDownload(downloadLocalLlmButton, "localLlmStopButton", downloadLocalLlm);
 deleteLocalLlmButton?.addEventListener("click", deleteLocalLlm);
 
 [llmApiKey, llmNoApiKey, llmBaseUrl, llmModel, targetLanguage, translationBatchSize, asrCorrectionMode, translationGlossary, llmSkipMusicTranslation].forEach((control) => {
@@ -3171,6 +3203,7 @@ async function loadVideo(file, filePath = "") {
 }
 
 async function extractAudio(file) {
+  if (needsFfmpegSetup()) return;
   const controller = beginTask();
   setWorkflowView("extract", { skipScroll: true });
   nextButton.disabled = true;
@@ -3268,16 +3301,14 @@ async function transcribeAudio(options = {}) {
 
   // FunASR (Chinese) and Cohere Transcribe 2 (CrispASR GGUF) use their own
   // runtimes and models, so neither requires a Whisper model or CUDA.
-  const usingFunAsr =
-    Boolean(asrChineseEngine && asrChineseEngine.value === "funasr") &&
-    ["auto", "zh"].includes(asrLanguage.value || "auto");
+  const usingFunAsr = activeAsrEngine() === "funasr";
   const usingCohere = isCohereAsrSelectedAndSupported();
 
-  if (!asrModel.value && !usingFunAsr && !usingCohere) {
+  if (!usingFunAsr && !usingCohere && !whisperModelReady()) {
     setWorkflowView("extract", { skipScroll: true });
     taskStatus.textContent = text.transcribeFailed;
-    taskDetail.textContent = "\u672a\u68c0\u6d4b\u5230\u53ef\u7528\u7684 Whisper \u6a21\u578b\uff0c\u8bf7\u5148\u5728\u8bc6\u522b\u5b57\u5e55\u9875\u4e0b\u8f7d\u6a21\u578b";
-    downloadAsrModel.focus();
+    taskDetail.textContent = whisperModelProblem();
+    asrModel.focus();
     return;
   }
 
@@ -3287,7 +3318,7 @@ async function transcribeAudio(options = {}) {
     return;
   }
 
-  if (!usingCohere && !(await validateDenoiseSelection())) {
+  if (!usingFunAsr && !usingCohere && !(await validateDenoiseSelection())) {
     taskStatus.textContent = text.transcribeFailed;
     return;
   }
@@ -3301,8 +3332,9 @@ async function transcribeAudio(options = {}) {
   taskStatus.textContent = text.transcribing;
   // The built-in engine is faster-whisper, MLX (Apple Silicon), or Cohere CrispASR.
   taskDetail.textContent = usingCohere
-    ? `正在运行 Cohere Transcribe 2 语音识别，模型：${getSelectedCohereAsrModelId() || "默认"}`
-    : `正在运行 Whisper 语音识别，模型：${normalizeAsrModel(asrModel.value)}，长视频可能需要几分钟`;
+    ? `正在用 Cohere Transcribe 2.0 识别，模型为 ${cohereModelName(getCohereAsrModelInfo())}`
+    : usingFunAsr ? "正在准备 FunASR 中文识别模型 Paraformer-zh"
+    : `正在用 Whisper ${asrModel.value} 识别，长视频可能需要几分钟`;
   progressBar.style.width = "88%";
   stepTranscribe.classList.add("active");
 
@@ -3316,7 +3348,7 @@ async function transcribeAudio(options = {}) {
         // Pass the translation target so the Chinese (FunASR) engine can size
         // cues to the target: short for long languages like English, normal
         // for compact CJK targets.
-        asrConfig: { ...getAsrSettings(), targetLanguage: (targetLanguage && targetLanguage.value) || "zh-CN" },
+        asrConfig: recognitionSettings(),
         // Set after the user explicitly chose to continue with the built-in
         // engine despite an inconclusive language detection.
         ...(options.acceptDegraded ? { acceptDegraded: true } : {})
@@ -3331,6 +3363,7 @@ async function transcribeAudio(options = {}) {
         if (downloaded) {
           return transcribeAudio(options);
         }
+        if (dockDownload) return;
         taskStatus.textContent = text.transcribeFailed;
         taskDetail.textContent = "已取消：Cohere 识别需要先下载引擎和语音模型";
         nextButton.disabled = false;
@@ -3341,10 +3374,12 @@ async function transcribeAudio(options = {}) {
       // Whisper 引擎强绑定 XXL：引擎未安装时服务端返回 409，引导用户下载
       // 并在完成后自动重试识别；用户取消则保持不转录。
       if (response.status === 409 && result.errorKind === "xxl-missing") {
+        endTask(controller);
         const downloaded = await ensureXxlEngineForTranscribe();
         if (downloaded) {
           return transcribeAudio(options);
         }
+        if (dockDownload) return;
         taskStatus.textContent = text.transcribeFailed;
         taskDetail.textContent = "已取消：Whisper 识别需要先下载 XXL 引擎";
         nextButton.disabled = false;
@@ -3676,6 +3711,7 @@ async function exportVideo() {
   if (!(await ensureSubtitleEditsSaved())) {
     return;
   }
+  if (needsFfmpegSetup()) return;
   if (!currentStyledSubtitleFile && !currentBilingualFile) {
     taskDetail.textContent = "\u8bf7\u5148\u5b8c\u6210\u5b57\u5e55\u7ffb\u8bd1";
     return;
@@ -4783,6 +4819,7 @@ async function loadPersistedAppSettings() {
     }
     updateAudioStage();
     updateDenoiseUi();
+    updateStudioChromeSummaries();
     runExportPreflight();
   } catch {
     setCredentialWarning("asr", "未能读取识别设置，已保留原有配置。");
@@ -5112,16 +5149,17 @@ function showExportPanelIfNeeded() {
 async function runExportPreflight() {
   if (batchMode) {
     const translatedCount = batchItems.filter((item) => itemTranslated(item)).length;
-    const ready = translatedCount > 0;
+    const ready = translatedCount > 0 && ffmpegState === "ready";
     renderExportPreflight([
       {
-        label: "\u5b57\u5e55\u6587\u4ef6",
-        ok: ready,
-        detail: ready ? `\u5df2\u7ffb\u8bd1 ${translatedCount}/${batchItems.length} \u4e2a\u6587\u4ef6` : "\u8bf7\u5148\u5b8c\u6210\u6279\u91cf\u7ffb\u8bd1"
+        label: "字幕文件",
+        ok: translatedCount > 0,
+        detail: translatedCount ? `已翻译 ${translatedCount}/${batchItems.length} 个文件` : "请先完成批量翻译"
       },
-      { label: "\u8f93\u51fa\u76ee\u5f55", ok: true, detail: exportOutputDir.value.trim() || "\u9ed8\u8ba4 exports \u76ee\u5f55" }
+      { label: "FFmpeg", ok: ffmpegState === "ready", detail: runtimeStatus.textContent },
+      { label: "输出目录", ok: true, detail: exportOutputDir.value.trim() || "默认 exports 目录" }
     ]);
-    setExportStatus(ready ? "\u53ef\u6279\u91cf\u538b\u5236" : "\u7b49\u5f85\u7ffb\u8bd1");
+    setExportStatus(ready ? "可批量压制" : translatedCount ? "请检查 FFmpeg" : "等待翻译");
     return { ok: ready };
   }
   if (!currentJobId) {
@@ -5149,6 +5187,10 @@ async function runExportPreflight() {
       throw new Error(result.error || "\u5bfc\u51fa\u68c0\u67e5\u5931\u8d25");
     }
     renderExportPreflight(result.checks);
+    const ffmpeg = result.checks.find(check => check.label === "FFmpeg");
+    if (ffmpeg && !["installing", "checking"].includes(ffmpegState)) {
+      setFfmpegUi(ffmpeg.ok ? "ready" : "missing");
+    }
     setExportStatus(result.ok ? "\u5bfc\u51fa\u5c31\u7eea" : "\u5bfc\u51fa\u672a\u5c31\u7eea");
     return result;
   } catch (error) {
@@ -5219,40 +5261,235 @@ function createEditableCell(value, placeholder, onInput) {
 }
 
 async function checkServer() {
+  const probe = ++ffmpegProbe;
   try {
     const response = await fetch("/api/health");
     const result = await response.json();
-    setFfmpegUi(result.ffmpeg ? text.ffmpegReady : "\u672a\u68c0\u6d4b\u5230 FFmpeg", Boolean(result.ffmpeg));
-    installFfmpegButton.disabled = Boolean(result.ffmpeg);
-    return Boolean(result.ffmpeg);
+    if (!response.ok || typeof result.ffmpeg !== "boolean") throw new Error(text.serverOffline);
+    if (probe === ffmpegProbe) setFfmpegUi(result.ffmpeg ? "ready" : "missing");
+    return result.ffmpeg;
   } catch {
-    setFfmpegUi(text.serverOffline, true);
+    if (probe === ffmpegProbe) setFfmpegUi("error", text.serverOffline);
     return null;
   }
 }
 
 async function refreshFfmpegStatus() {
-  checkFfmpegButton.disabled = true;
-  settingsCheckFfmpegButton.disabled = true;
-  setFfmpegUi("\u6b63\u5728\u68c0\u6d4b FFmpeg", true);
+  const probe = ++ffmpegProbe;
+  setFfmpegUi("checking");
   try {
     const response = await fetch("/api/ffmpeg-status");
     const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || "FFmpeg \u68c0\u6d4b\u5931\u8d25");
+    if (!response.ok || typeof result.installed !== "boolean") {
+      throw new Error(result.error || "FFmpeg 检测失败");
     }
-    const message = result.installed
-      ? `FFmpeg \u5df2\u5c31\u7eea`
-      : "\u5fc5\u987b\u5b89\u88c5 FFmpeg\uff0c\u5426\u5219\u65e0\u6cd5\u63d0\u53d6\u97f3\u9891\u548c\u538b\u5236\u89c6\u9891";
-    setFfmpegUi(message, result.installed);
+    if (probe === ffmpegProbe) {
+      setFfmpegUi(result.installed ? "ready" : "missing");
+      if (!result.installed && result.partialBytes) {
+        settingsInstallFfmpegButton.textContent = "继续下载";
+        installFfmpegButton.textContent = "继续 FFmpeg";
+        settingsFfmpegStatus.textContent = "已下载 " + cudaSize(result.partialBytes) + "，可继续下载。";
+      }
+      restoreDownloadControls(settingsInstallFfmpegButton, result.installed);
+      if (activeWorkflowStep === "export" && !batchMode) runExportPreflight();
+    }
     return result;
   } catch (error) {
-    setFfmpegUi(formatFetchError(error), true);
+    if (probe === ffmpegProbe) setFfmpegUi("error", formatFetchError(error));
     return null;
-  } finally {
-    checkFfmpegButton.disabled = false;
-    settingsCheckFfmpegButton.disabled = false;
   }
+}
+
+// One transfer owns the log dock. Settings and dock actions always refer to
+// its task ID, never to a video that happens to be selected.
+function bindDownload(button, stopId, start) {
+  const stop = document.querySelector("#" + stopId);
+  downloadStops.set(button, stop);
+  stop.addEventListener("click", () => interruptDownload("stop"));
+  button.addEventListener("click", () => {
+    if (currentDownload?.buttons.includes(button)) return interruptDownload("pause");
+    const saved = interruptedDownloads.get(button);
+    if (saved && matchesSelection(saved)) return startDownload(saved);
+    if (saved) forgetDownload(button);
+    return start();
+  });
+}
+
+function matchesSelection(item) {
+  return !item.picker || item.picker.value === item.modelId;
+}
+
+function forgetDownload(button) {
+  const saved = interruptedDownloads.get(button);
+  if (!saved) return;
+  for (const target of saved.buttons) interruptedDownloads.delete(target);
+  if (dockDownload === saved) {
+    dockDownload = null;
+    taskDownloadButton.classList.add("hidden");
+  }
+}
+
+function downloadPrimaryAction() {
+  if (currentDownload) return interruptDownload("pause");
+  if (dockDownload) {
+    if (matchesSelection(dockDownload)) return startDownload(dockDownload);
+    return forgetDownload(dockDownload.buttons[0]);
+  }
+  return cudaPrimaryAction();
+}
+
+function renderDownloadDock(action, canPause, resumable, busy) {
+  taskDownloadButton.classList.toggle("hidden", !canPause && !resumable);
+  taskDownloadButton.textContent = action;
+  taskDownloadButton.disabled = busy;
+  taskStopButton.classList.toggle("hidden", !canPause);
+  taskStopButton.disabled = busy;
+}
+
+function syncDownloadButtons() {
+  const busy = installingCuda || Boolean(currentDownload);
+  for (const button of [...downloadStops.keys(), installCudaButton, headerInstallCudaButton,
+    installDenoiseButton, deleteAsrModelButton, deleteCohereAsrButton, deleteLocalLlmButton, updateYtDlpButton]) {
+    if (!button) continue;
+    const owns = currentDownload?.buttons.includes(button) ||
+      (installingCuda && (button === installCudaButton || button === headerInstallCudaButton));
+    button.inert = busy && !owns;
+  }
+}
+
+// A settings refresh can happen while another transfer owns the dock.
+function restoreDownloadControls(button, complete) {
+  if (currentDownload?.buttons.includes(button)) {
+    if (!currentDownload.settled) renderDownload(currentDownload, false);
+    return;
+  }
+  const saved = interruptedDownloads.get(button);
+  if (!saved) return;
+  if (complete || !matchesSelection(saved)) return forgetDownload(button);
+  renderDownload(saved, false);
+}
+
+function renderDownload(item, dock = true) {
+  const { bytes, totalBytes, percent = 0, speed, retries, detail, label, phase } = item.progress;
+  const locked = phase === "install" || phase === "check";
+  const ended = ["paused", "stopped", "failed"].includes(phase);
+  const action = phase === "failed" ? "重试" : ended ? "继续" : "暂停";
+  const pending = Boolean(item.request);
+  const pct = Math.min(100, Math.max(0, Math.floor(percent)));
+  const title = phase === "check" ? "校验中" : phase === "install" ? "安装中" :
+    phase === "failed" ? "下载失败" : phase === "paused" ? "已暂停" : phase === "stopped" ? "已停止" :
+    pending ? item.request === "pause" ? "正在暂停" : "正在停止" : "下载中";
+  const amount = totalBytes && Number.isFinite(bytes)
+    ? cudaSize(bytes) + " / " + cudaSize(totalBytes) : bytes ? cudaSize(bytes) : "";
+  const info = [label || item.title, amount, !ended && speed > 0 ? cudaSize(speed) + "/s" : "",
+    retries ? "自动续传 " + retries + " 次" : ""].filter(Boolean).join(" · ");
+  const note = phase === "failed" ? detail : ended ? "已保留进度，可继续下载" : detail;
+  const summary = ended ? [info, note].join(" · ") : locked || !amount ? detail || item.title : info;
+  const state = title + (totalBytes && !locked ? " " + pct + "%" : "");
+  for (const button of item.buttons) {
+    button.disabled = pending || locked;
+    button.textContent = (locked ? title : action) + (button === installFfmpegButton ? " FFmpeg" : "");
+    const stop = downloadStops.get(button);
+    stop.classList.toggle("hidden", locked || ended);
+    stop.disabled = pending;
+  }
+  setState(item.status, state + " · " + summary, phase === "failed" ? "error" : "");
+  if (!dock) return;
+  renderDownloadDock(action, !ended && !locked, ended, pending || locked);
+  taskName.textContent = item.title;
+  taskStatus.textContent = state;
+  taskDetail.title = taskDetail.textContent = summary;
+  progressBar.style.width = pct + "%";
+}
+
+async function interruptDownload(action) {
+  const item = currentDownload;
+  if (!item || item.request || ["check", "install"].includes(item.progress.phase)) return;
+  item.request = action;
+  renderDownload(item);
+  try {
+    const response = await fetch("/api/tasks/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ taskId: activeTaskId, downloadAction: action })
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "控制请求失败，请重试。");
+    await item.finished;
+  } catch (error) {
+    if (currentDownload === item) appendTaskLogLine(formatFetchError(error));
+  } finally {
+    if (currentDownload === item) {
+      item.request = "";
+      renderDownload(item);
+    }
+  }
+}
+
+function startDownload(config) {
+  if (activeTaskController || batchActive || currentDownload || installingCuda) {
+    setState(config.status, "请等当前任务完成或停止后再下载", "error");
+    return false;
+  }
+  const item = { ...config, request: "", progress: { ...config.progress, phase: "prepare", speed: 0,
+    detail: config.preparing || "正在准备下载 " + config.title + "…" } };
+  forgetDownload(item.buttons[0]);
+  currentDownload = item;
+  item.setBusy(true);
+  syncDownloadButtons();
+  const controller = beginUtilityProgress(item.title, item.progress.detail, 0, 0, progress => {
+    if (currentDownload !== item || item.settled) return;
+    item.progress = progress;
+    renderDownload(item);
+  });
+  renderDownload(item);
+  item.finished = runDownload(item, controller);
+  return item.finished;
+}
+
+async function runDownload(item, controller) {
+  let done = false;
+  try {
+    const response = await fetch(item.url, {
+      method: "POST", signal: controller.signal,
+      headers: getTaskHeaders({ "Content-Type": "application/json", ...item.headers }),
+      body: item.payload && JSON.stringify(item.payload)
+    });
+    const result = await response.json();
+    item.settled = true;
+    if (result.phase === "paused" || result.phase === "stopped") {
+      item.progress = { ...item.progress, ...result.progress, phase: result.phase };
+    } else {
+      if (!response.ok || result.ok === false) throw new Error(result.error || "下载失败，请重试。");
+      await item.success?.(result);
+      done = true;
+    }
+  } catch (error) {
+    item.progress = { ...item.progress, phase: isAbortError(error) ? "stopped" : "failed", detail: formatFetchError(error) };
+  } finally {
+    item.settled = true;
+    if (item.refresh) await item.refresh();
+    currentDownload = null;
+    item.setBusy(false, done);
+    syncDownloadButtons();
+    const ownsDock = controller === activeTaskController;
+    if (ownsDock) endTask(controller);
+    for (const button of item.buttons) downloadStops.get(button).classList.add("hidden");
+    if (done) {
+      if (ownsDock) {
+        taskStatus.textContent = "已完成";
+        taskDetail.title = taskDetail.textContent = item.complete || item.title + " 已就绪";
+        progressBar.style.width = "100%";
+      }
+    } else if (matchesSelection(item)) {
+      const saved = { ...item, settled: false, finished: null, request: "" };
+      for (const button of item.buttons) interruptedDownloads.set(button, saved);
+      if (ownsDock) {
+        dockDownload = saved;
+        renderDownload(saved);
+      }
+    }
+  }
+  return done;
 }
 
 async function installFfmpeg() {
@@ -5261,7 +5498,7 @@ async function installFfmpeg() {
     message: "FFmpeg \u662f\u63d0\u53d6\u97f3\u9891\u548c\u538b\u5236\u89c6\u9891\u7684\u5fc5\u8981\u7ec4\u4ef6\u3002",
     detail: isMacClient
       ? "将通过 Homebrew 安装（brew install ffmpeg，含 libass），可能需要等待几分钟。"
-      : "\u4f18\u5148\u901a\u8fc7 winget \u5b89\u88c5\uff1b\u82e5 winget \u4e0d\u53ef\u7528\u5219\u81ea\u52a8\u4e0b\u8f7d\u4fbf\u643a\u7248\uff08\u542b libass\uff09\uff0c\u53ef\u80fd\u9700\u8981\u7b49\u5f85\u4e00\u6bb5\u65f6\u95f4\u3002",
+      : "下载并校验便携版（含 libass），安装到本程序目录。支持暂停和断点续传。",
     primaryText: "\u5f00\u59cb\u5b89\u88c5",
     secondaryText: "\u53d6\u6d88",
     tone: "warning"
@@ -5270,8 +5507,23 @@ async function installFfmpeg() {
     return;
   }
 
+  if (!isMacClient) {
+    return startDownload({
+      buttons: [settingsInstallFfmpegButton, installFfmpegButton], status: settingsFfmpegStatus,
+      title: "FFmpeg", url: "/api/ffmpeg-install", headers: { "X-Download-Mode": "portable" },
+      setBusy(busy, done) {
+        ++ffmpegProbe;
+        setFfmpegUi(busy ? "installing" : done ? "ready" : "missing");
+        installFfmpegButton.textContent = settingsInstallFfmpegButton.textContent = done ? "已安装" : "安装 FFmpeg";
+      },
+      success(result) {
+        if (!result.status?.installed) throw new Error("未检测到 FFmpeg，请重试。");
+      }
+    });
+  }
+
   const controller = beginUtilityProgress("FFmpeg", "\u6b63\u5728\u542f\u52a8 FFmpeg \u5b89\u88c5", 18, 82);
-  setFfmpegUi("\u6b63\u5728\u542f\u52a8 FFmpeg \u5b89\u88c5", true);
+  setFfmpegUi("installing");
   try {
     const response = await fetch("/api/ffmpeg-install", { method: "POST", headers: getTaskHeaders(), signal: controller.signal });
     const result = await response.json();
@@ -5281,28 +5533,36 @@ async function installFfmpeg() {
     const refreshed = await refreshFfmpegStatus();
     const ok = Boolean(result.status?.installed || refreshed?.installed);
     const message = ok ? text.ffmpegReady : "\u5df2\u6267\u884c FFmpeg \u5b89\u88c5\uff0c\u4f46\u5c1a\u672a\u5728\u5f53\u524d\u4f1a\u8bdd\u68c0\u6d4b\u5230\uff0c\u8bf7\u70b9\u51fb\u68c0\u6d4b FFmpeg";
-    setFfmpegUi(message, ok);
+    setFfmpegUi(ok ? "ready" : "missing", message);
     finishUtilityProgress("FFmpeg", message, ok);
   } catch (error) {
     if (isAbortError(error)) {
-      setFfmpegUi(text.cancelled, false);
+      setFfmpegUi("missing", "FFmpeg 安装已停止");
       finishUtilityProgress(text.cancelled, "FFmpeg \u5b89\u88c5\u5df2\u505c\u6b62", false);
       return;
     }
     const message = formatFetchError(error);
-    setFfmpegUi(message, false);
+    setFfmpegUi("missing", message);
     finishUtilityProgress("FFmpeg", message, false);
   }
 }
 
-function setFfmpegUi(message, installDisabled) {
-  runtimeStatus.textContent = message;
-  settingsFfmpegStatus.textContent = message;
-  installFfmpegButton.disabled = installDisabled;
-  settingsInstallFfmpegButton.disabled = installDisabled;
-  const ready = String(message || "").includes("FFmpeg \u5df2\u5c31\u7eea");
-  runtimeCard?.classList.toggle("error", !ready);
-  updateRuntimeCardTone();
+function setFfmpegUi(state, message) {
+  ffmpegState = state;
+  const labels = {
+    checking: "正在检测 FFmpeg",
+    installing: "正在安装 FFmpeg",
+    ready: text.ffmpegReady,
+    missing: "未检测到 FFmpeg",
+    error: "FFmpeg 检测失败"
+  };
+  runtimeStatus.textContent = labels[state];
+  settingsFfmpegStatus.textContent = message || labels[state];
+  checkFfmpegButton.disabled = settingsCheckFfmpegButton.disabled = state === "checking" || state === "installing";
+  installFfmpegButton.disabled = settingsInstallFfmpegButton.disabled = state !== "missing";
+  renderEnvironment();
+  if (activeWorkflowStep === "extract" || activeWorkflowStep === "transcribe") updateAudioStage();
+  if (activeWorkflowStep === "export" && batchMode) runExportPreflight();
 }
 
 // --- Faster-Whisper-XXL engine (on-demand download) ------------------------
@@ -5316,7 +5576,8 @@ async function refreshXxlEngineStatus() {
     latestXxlEngineStatus = result;
     // XXL only exists for Windows; elsewhere Whisper uses the built-in engine.
     const supported = result.supported !== false;
-    downloadXxlEngineButton.hidden = !supported;
+    xxlEngineAction.hidden = !supported || (!result.installed && result.required === false);
+    downloadXxlEngineButton.hidden = !supported || result.installed;
     if (!supported) {
       setXxlEngineUi("XXL 引擎仅有 Windows 版，本机 Whisper 识别使用内置引擎", true);
     } else {
@@ -5332,24 +5593,27 @@ async function refreshXxlEngineStatus() {
 function setXxlEngineUi(message, installed) {
   xxlEngineStatus.textContent = message;
   downloadXxlEngineButton.disabled = Boolean(installed) || xxlDownloadInProgress;
+  const partial = latestXxlEngineStatus?.partialBytes;
+  if (!installed && partial) {
+    xxlEngineStatus.textContent = "XXL 引擎已下载 " + cudaSize(partial);
+    downloadXxlEngineButton.textContent = "继续下载";
+  }
+  restoreDownloadControls(downloadXxlEngineButton, installed);
   updateXxlEngineHint();
 }
 
 // Whether the Whisper route still needs the XXL download. A status without
 // the supported flag comes from a Windows build, where XXL is the default.
 function xxlEngineNeedsDownload(status) {
-  return Boolean(status) && status.supported !== false && !status.installed;
+  return Boolean(status) && status.supported !== false && status.required !== false && !status.installed;
 }
 
 // Highlight only on the whisper route: FunASR handles Chinese without the
 // XXL engine, so nagging there would be wrong.
 function updateXxlEngineHint() {
-  if (!xxlEngineMissingHint) {
-    return;
-  }
-  const whisperRoute = !asrChineseEngine || (asrChineseEngine.value !== "funasr" && asrChineseEngine.value !== "cohere");
   const missing = xxlEngineNeedsDownload(latestXxlEngineStatus);
-  xxlEngineMissingHint.hidden = !(missing && whisperRoute);
+  xxlEngineMissingHint.hidden = !(missing && usesWhisper());
+  renderEnvironment();
 }
 
 async function downloadXxlEngine() {
@@ -5365,37 +5629,20 @@ async function downloadXxlEngine() {
     return false;
   }
 
-  xxlDownloadInProgress = true;
-  downloadXxlEngineButton.disabled = true;
-  const controller = beginUtilityProgress("XXL 引擎", "正在下载 XXL 引擎（约 1.4GB）", 2, 2);
-  xxlEngineStatus.textContent = "XXL 引擎：正在下载…";
-  try {
-    const response = await fetch("/api/xxl-engine/download", {
-      method: "POST",
-      headers: getTaskHeaders(),
-      signal: controller.signal
-    });
-    const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || "XXL 引擎下载失败");
-    }
-    finishUtilityProgress("XXL 引擎", "XXL 引擎下载完成", true);
-    await refreshXxlEngineStatus();
-    return true;
-  } catch (error) {
-    if (isAbortError(error)) {
-      xxlEngineStatus.textContent = "XXL 引擎：已取消下载";
-      finishUtilityProgress(text.cancelled, "XXL 引擎下载已停止", false);
-      return false;
-    }
-    const message = formatFetchError(error);
-    xxlEngineStatus.textContent = message;
-    finishUtilityProgress("XXL 引擎", message, false);
-    return false;
-  } finally {
-    xxlDownloadInProgress = false;
-    downloadXxlEngineButton.disabled = Boolean(latestXxlEngineStatus?.installed);
-  }
+  return startXxlDownload();
+}
+
+function startXxlDownload() {
+  return startDownload({
+    buttons: [downloadXxlEngineButton], status: xxlEngineStatus, title: "XXL 引擎",
+    url: "/api/xxl-engine/download", complete: "XXL 引擎下载完成",
+    setBusy(busy) {
+      xxlDownloadInProgress = busy;
+      downloadXxlEngineButton.disabled = busy || Boolean(latestXxlEngineStatus?.installed);
+      downloadXxlEngineButton.textContent = "下载 XXL 引擎";
+    },
+    success: () => refreshXxlEngineStatus()
+  });
 }
 
 // 409 xxl-missing gate: offer the engine download, then let the caller retry.
@@ -5411,42 +5658,144 @@ async function ensureXxlEngineForTranscribe() {
   if (!confirmed) {
     return false;
   }
-  return downloadXxlEngine();
+  return startXxlDownload();
 }
 
-function updateRuntimeCardTone(cudaResult = latestCudaStatus) {
-  const ffmpegReady = runtimeStatus.textContent.includes("FFmpeg \u5df2\u5c31\u7eea");
-  const cudaNeedsAttention = Boolean(
-    ffmpegReady &&
-    cudaResult?.hasNvidiaGpu &&
-    (!cudaResult?.cudaInstalled || !cudaResult?.cudaRuntimeReady)
-  );
-  runtimeCard?.classList.toggle("warning", cudaNeedsAttention);
-  if (runtimeCard) {
-    runtimeCard.title = cudaNeedsAttention
-      ? cudaResult?.cudaInstalled
-        ? "\u68c0\u6d4b\u5230 CUDA\uff0c\u4f46\u4e0e faster-whisper GPU \u8fd0\u884c\u5e93\u4e0d\u5339\u914d\uff1b\u53ef\u4fdd\u7559\u73b0\u6709 CUDA\uff0c\u5e76\u8865\u88c5 CUDA 12 \u8fd0\u884c\u5e93\u3002"
-        : "\u68c0\u6d4b\u5230 NVIDIA \u663e\u5361\uff0c\u4f46\u672a\u5b89\u88c5\u672c\u7a0b\u5e8f\u9700\u8981\u7684 CUDA 12 \u8fd0\u884c\u5e93\uff1b\u8bed\u97f3\u8bc6\u522b\u4ecd\u53ef\u4f7f\u7528 CPU\u3002"
-      : "";
+// Show only requirements for the active route. An existing audio job can be
+// recognized without extracting again, and subtitle editing needs no FFmpeg.
+function batchNeedsExtraction(restart = batchItems.every(itemRecognized)) {
+  return batchItems.some(item => !item.jobId && (restart || !itemRecognized(item)));
+}
+
+function needsAudioExtraction() {
+  return batchMode ? batchNeedsExtraction() : Boolean(selectedFile && !currentJobId);
+}
+
+function needsFfmpegSetup() {
+  if (ffmpegState !== "missing" && ffmpegState !== "error") return false;
+  openModelSettings("runtime");
+  return true;
+}
+
+function activeAsrEngine() {
+  if (isCohereAsrSelectedAndSupported()) return "cohere";
+  if (asrChineseEngine.value === "funasr" && ["auto", "zh"].includes(asrLanguage.value || "auto")) return "funasr";
+  return "whisper";
+}
+
+function usesWhisper() {
+  return activeAsrEngine() === "whisper";
+}
+
+// Preserve each engine's choices in settings. Hidden Whisper controls must
+// not gate a FunASR/Cohere run. Only use a local model for fallback.
+function recognitionSettings() {
+  const settings = { ...getAsrSettings(), targetLanguage: targetLanguage.value || "zh-CN" };
+  if (!usesWhisper()) {
+    settings.denoiseMode = "off";
+    if (!whisperModelReady()) settings.model = whisperModels?.find(item => item.downloaded)?.id || "";
   }
-  syncStudioRuntimeFooter(ffmpegReady, cudaNeedsAttention, cudaResult);
+  return settings;
 }
 
-function runStartupChecks(ffmpegReady) {
-  if (ffmpegReady !== true) {
-    // null = server unreachable; checkServer already showed the offline state.
-    if (ffmpegReady === false) {
-      setFfmpegUi("\u5fc5\u987b\u5b89\u88c5 FFmpeg\uff0c\u5426\u5219\u65e0\u6cd5\u63d0\u53d6\u97f3\u9891\u548c\u538b\u5236\u89c6\u9891", false);
-      taskDetail.textContent = "\u542f\u52a8\u68c0\u67e5\uff1a\u8bf7\u5148\u5728\u53f3\u4e0a\u89d2\u5b89\u88c5\u6216\u68c0\u6d4b FFmpeg";
+function recognitionRequirement() {
+  if (isCohereAsrSelectedAndSupported()) {
+    const runtime = latestCohereAsrStatus?.runtime;
+    if (runtime?.supported === false) {
+      return { message: "本机不支持 Cohere，请切换识别引擎。", target: asrChineseEngine };
     }
+    if (runtime && (!runtime.installed || !getCohereAsrModelInfo()?.downloaded)) {
+      return { message: "请先下载 Cohere 识别所需的引擎和模型。", target: downloadCohereAsrButton };
+    }
+    return null;
+  }
+  if (usesWhisper()) {
+    if (asrModelCheckFailed) {
+      return { message: "无法检测 Whisper 模型，请刷新模型列表。", target: refreshAsrModelsButton };
+    }
+    if (whisperModels && !whisperModelReady()) {
+      return { message: whisperModelProblem(), target: asrModel };
+    }
+    if (asrDevice.value === "cuda" && !checkingCuda && !cudaReady()) {
+      return { message: "CUDA 不可用，请改用 CPU 或检查运行环境。", target: asrDevice };
+    }
+    if (xxlEngineNeedsDownload(latestXxlEngineStatus)) {
+      return { message: "Whisper 需要下载 XXL 引擎（约 1.4 GB）。", target: downloadXxlEngineButton };
+    }
+  }
+  if (usesWhisper() && asrDenoiseMode.value === "mdx-net" && denoiseInstalled === false) {
+    return { message: "请安装 MDX-Net 或关闭音频降噪。", target: asrDenoiseMode };
+  }
+  return null;
+}
+
+function stepRequirement(asrIssue = recognitionRequirement()) {
+  const recognize = activeWorkflowStep === "extract" || activeWorkflowStep === "transcribe";
+  const extract = recognize && needsAudioExtraction();
+  if (extract || activeWorkflowStep === "export") {
+    if (ffmpegState === "error") return { message: "无法检测 FFmpeg，请检查本地服务。" };
+    if (ffmpegState === "missing") {
+      return { message: extract ? "提取音频前需要安装 FFmpeg。" : "压制视频前需要安装 FFmpeg。" };
+    }
+  }
+  return recognize ? asrIssue : null;
+}
+
+function openRequirement(issue) {
+  if (!issue) return;
+  if (!issue.target) {
+    openModelSettings("runtime");
     return;
   }
+  if (settingsDrawerOpen) setSettingsTab("asr");
+  issue.target.scrollIntoView({ block: "center" });
+  issue.target.focus({ preventScroll: true });
+}
 
-  const selectedEngine = asrChineseEngine ? normalizeAsrChineseEngine(asrChineseEngine.value) : "whisper";
-  if (!asrModel.value && selectedEngine === "whisper") {
-    setWorkflowView("extract", { skipScroll: true });
-    taskDetail.textContent = "\u542f\u52a8\u68c0\u67e5\uff1a\u8bf7\u5148\u4e0b\u8f7d Whisper \u6a21\u578b";
+function cudaReady() {
+  return latestCudaStatus?.hasNvidiaGpu && latestCudaStatus.cudaInstalled && latestCudaStatus.cudaRuntimeReady;
+}
+
+function systemHealth() {
+  if (ffmpegState === "error") return ["error", "无法检测 FFmpeg，请检查本地服务并重新检测。"];
+  if (ffmpegState === "missing") return ["error", "请安装 FFmpeg 以提取音频和压制视频。"];
+  if (ffmpegState === "installing") return ["checking", "正在安装 FFmpeg，请稍候。"];
+  if (installingCuda) return ["checking", cudaPhaseText(cudaTransferState.phase) + " · CUDA 运行库"];
+  if (ffmpegState === "checking" || checkingCuda) return ["checking", "正在检测运行环境…"];
+  if (!latestCudaStatus) return ["warning", "显卡检测失败，请重新检测或使用 CPU。"];
+  if (usesWhisper() && asrDevice.value === "cuda" && !cudaReady()) {
+    return ["error", "所选 CUDA 设备不可用，请改用 CPU 或检查 CUDA 运行库。"];
   }
+  if (usesWhisper() && latestCudaStatus.hasNvidiaGpu && !cudaReady() && asrDevice.value !== "cpu") {
+    return ["warning", "可使用 CPU 识别。安装匹配的 CUDA 运行库后可启用显卡加速。"];
+  }
+  return ["ready", "本地服务与视频处理环境已就绪。"];
+}
+
+function renderEnvironment() {
+  const [tone, summary] = systemHealth();
+  const asrIssue = recognitionRequirement();
+  const issue = stepRequirement(asrIssue);
+  const showAsr = asrIssue && ["import", "extract", "transcribe"].includes(activeWorkflowStep);
+  const showStep = issue && !activeTaskController && !batchActive;
+  envHealthButton.dataset.tone = tone === "ready" && showAsr ? "warning" : tone;
+  envHealthButton.title = showAsr ? summary + " " + asrIssue.message : summary;
+  envHealthButton.setAttribute("aria-label", "环境，" + envHealthButton.title);
+  for (const state of ["checking", "warning", "error"]) {
+    runtimeCard.classList.toggle(state, tone === state);
+    footerHealthDot.classList.toggle(state, tone === state);
+  }
+  if (runtimeSummary.textContent !== summary) runtimeSummary.textContent = summary;
+  runtimeAsrHint.classList.toggle("hidden", !asrIssue);
+  runtimeAsrMessage.textContent = asrIssue?.message || "";
+  stepEnvironment.classList.toggle("hidden", !showStep);
+  stepEnvironment.dataset.tone = issue?.target ? "warning" : "error";
+  const message = showStep ? issue.message : "";
+  if (stepEnvironmentMessage.textContent !== message) {
+    stepEnvironmentMessage.textContent = message;
+    stepEnvironmentAction.textContent = issue?.target ? "去设置" : "查看环境";
+  }
+  syncStudioRuntimeFooter(latestCudaStatus);
 }
 
 async function loadRecentJobs() {
@@ -5610,7 +5959,7 @@ async function restoreJob(job) {
   currentTranslatedVttFile = job.translatedVttFile || null;
   currentBilingualVttFile = job.bilingualVttFile || null;
   if (job.asrConfig) {
-    asrModel.value = normalizeAsrModel(job.asrConfig.model);
+    restoreWhisperSelection(job.asrConfig.model);
     asrLanguage.value = normalizeAsrLanguage(job.asrConfig.language);
     if (asrChineseEngine) {
       asrChineseEngine.value = normalizeAsrChineseEngine(job.asrConfig.chineseEngine);
@@ -5622,7 +5971,6 @@ async function restoreJob(job) {
         cohereAsrModel.value = savedCohereAsrModelId;
       }
     }
-    updateChineseEngineHint();
     asrDevice.value = normalizeAsrDevice(job.asrConfig.device);
     asrComputeType.value = normalizeAsrComputeType(job.asrConfig.computeType);
     asrVadFilter.value = normalizeAsrVadFilter(job.asrConfig.vadFilter);
@@ -5645,6 +5993,7 @@ async function restoreJob(job) {
     // diarizeDevice gets the same treatment: it is a machine-local
     // acceleration preference, so restoring a job must not override the
     // user's current selection.
+    updateAsrEngineUi();
     updateDiarizationEngineUi();
     saveAsrSettings();
   }
@@ -5837,17 +6186,14 @@ function loadAsrSettings() {
 }
 
 function applyAsrSettings(saved = {}) {
-  asrModel.value = normalizeAsrModel(saved.model);
+  restoreWhisperSelection(saved.model, { preferLocal: true });
   asrLanguage.value = normalizeAsrLanguage(saved.language);
   if (asrChineseEngine) {
     asrChineseEngine.value = normalizeAsrChineseEngine(saved.chineseEngine);
   }
   if (cohereRetryWindows) cohereRetryWindows.checked = saved.cohereRetryWindows === true;
   savedCohereAsrModelId = normalizeCohereAsrModel(saved.cohereModel);
-  if (cohereAsrModel && savedCohereAsrModelId) {
-    cohereAsrModel.value = savedCohereAsrModelId;
-  }
-  updateChineseEngineHint();
+  if (latestCohereAsrStatus) renderCohereAsrOptions({ preferLocal: true });
   asrDevice.value = normalizeAsrDevice(saved.device);
   asrComputeType.value = normalizeAsrComputeType(saved.computeType);
   asrVadFilter.value = normalizeAsrVadFilter(saved.vadFilter);
@@ -5872,7 +6218,7 @@ function applyAsrSettings(saved = {}) {
     asrHfToken.value = saved.hfToken;
   }
   updateDiarizationEngineUi();
-  updateDenoiseUi();
+  updateAsrEngineUi();
 }
 
 function saveAsrSettings() {
@@ -5883,7 +6229,7 @@ function saveAsrSettings() {
 
 function getAsrSettings() {
   return {
-    model: normalizeAsrModel(asrModel.value),
+    model: normalizeAsrModel(asrModel.value || preferredWhisperId),
     language: normalizeAsrLanguage(asrLanguage.value),
     chineseEngine: normalizeAsrChineseEngine(asrChineseEngine && asrChineseEngine.value),
     cohereModel: getSelectedCohereAsrModelId(),
@@ -5921,7 +6267,9 @@ function normalizeAsrMaxSpeakers(value) {
 }
 
 function asrModelOptionLabel(model) {
-  return model.recommended ? `${model.label}（推荐）` : model.label;
+  const label = model.recommended ? `${model.label}（推荐）` : model.label;
+  const size = model.size?.replace(/^~/, "约 ");
+  return [label, size, model.downloaded ? "已下载" : "未下载"].filter(Boolean).join(" · ");
 }
 
 function normalizeAsrModel(value) {
@@ -5987,95 +6335,104 @@ function normalizeAsrDenoiseMode(value) {
 }
 
 function resetDeleteAsrConfirm() {
+  if (pendingDeleteAsrModel) asrModelStatus.textContent = "";
   pendingDeleteAsrModel = "";
   if (pendingDeleteAsrTimer) {
     window.clearTimeout(pendingDeleteAsrTimer);
     pendingDeleteAsrTimer = null;
   }
-  deleteAsrModelButton.textContent = "删除当前模型";
+  deleteAsrModelButton.textContent = "删除模型";
 }
 
-function updateAsrSelectionStatus(count = downloadedAsrModelCount) {
-  const selected = normalizeAsrModel(asrModel.value);
-  if (!count) {
-    asrModelStatus.textContent = "尚未检测到已下载的 Whisper 模型";
-    return;
-  }
-  asrModelStatus.textContent = selected
-    ? `已下载 ${count} 个模型，当前识别使用：${selected}`
-    : `已下载 ${count} 个模型，请选择识别模型`;
+function selectedWhisperModel() {
+  return whisperModels?.find(model => model.id === asrModel.value);
 }
-async function refreshAsrModels(models) {
+
+function whisperModelReady() {
+  return !asrModelCheckFailed && Boolean(selectedWhisperModel()?.downloaded);
+}
+
+function whisperModelProblem() {
+  if (asrModelCheckFailed) return "无法检测 Whisper 模型，请刷新模型列表。";
+  const model = selectedWhisperModel();
+  return model ? `请下载 Whisper ${model.label}，或选择已下载的模型。` : "请先选择并下载 Whisper 模型。";
+}
+
+// On startup a saved ID can be a legacy default or a removed model. Once
+// the picker is in use, keep its exact selection even during a refresh.
+function chooseAsrModel(models, preferredId, { preferLocal = false } = {}) {
+  const preferred = models.find(model => model.id === preferredId);
+  if (preferred && (!preferLocal || preferred.downloaded)) return preferred;
+  return models.find(model => model.downloaded) || preferred
+    || models.find(model => model.recommended) || models[0];
+}
+
+function restoreWhisperSelection(id, options) {
+  if (id) preferredWhisperId = normalizeAsrModel(id);
+  if (!whisperModels) return;
+  const selected = chooseAsrModel(whisperModels, preferredWhisperId, options);
+  asrModel.value = selected?.id || "";
+  preferredWhisperId = asrModel.value;
   resetDeleteAsrConfirm();
-  // The XXL engine and Cohere ASR rows ride the same refresh cycle as the model list.
-  refreshXxlEngineStatus();
-  refreshCohereAsrStatus();
-  let savedAsrSettings = {};
-  try {
-    savedAsrSettings = JSON.parse(localStorage.getItem("aiSubtitleAsrSettings") || "{}");
-  } catch {
-    savedAsrSettings = {};
+  resetWhisperDownloadStatus();
+  updateAsrSelectionStatus();
+}
+
+function updateAsrSelectionStatus() {
+  const model = selectedWhisperModel();
+  const unavailable = whisperModelBusy || !model || asrModelCheckFailed;
+  asrModel.disabled = unavailable;
+  refreshAsrModelsButton.disabled = whisperModelBusy;
+  downloadAsrButton.hidden = Boolean(model?.downloaded);
+  downloadAsrButton.disabled = unavailable || downloadAsrButton.hidden;
+  deleteAsrModelButton.hidden = !model?.downloaded;
+  deleteAsrModelButton.disabled = unavailable || deleteAsrModelButton.hidden;
+  if (!unavailable && !model.downloaded && model.partialBytes) {
+    downloadAsrButton.textContent = "继续下载";
+    setState(whisperDownloadStatus, "已下载 " + cudaSize(model.partialBytes) + "，可继续下载。");
   }
-  const savedModel = normalizeAsrModel(asrModel.value || savedAsrSettings.model);
-  asrModelStatus.textContent = "\u6b63\u5728\u68c0\u67e5\u672c\u673a\u6a21\u578b";
+  restoreDownloadControls(downloadAsrButton, model?.downloaded);
+  updateStudioChromeSummaries();
+}
+
+async function refreshAsrModels(models) {
+  const request = ++whisperListRequest;
+  resetDeleteAsrConfirm();
+  refreshXxlEngineStatus();
+  asrModelStatus.textContent = "正在检查本机模型…";
   try {
-    let result = { models };
     if (!models) {
       const response = await fetch("/api/asr-models");
-      result = await response.json();
-      if (!response.ok) {
-        throw new Error(result.error || "检查模型失败");
-      }
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "检查模型失败");
+      models = result.models;
     }
-
-    const downloaded = result.models.filter((model) => model.downloaded);
-    downloadedAsrModelCount = downloaded.length;
+    if (request !== whisperListRequest) return;
+    if (!Array.isArray(models)) throw new Error("模型列表无效，请重试。");
+    const preferLocal = !whisperModels?.length;
+    whisperModels = models;
+    asrModelCheckFailed = false;
     asrModel.innerHTML = "";
-    if (downloaded.length === 0) {
-      const option = document.createElement("option");
-      option.value = "";
-      option.textContent = "\u8bf7\u5148\u4e0b\u8f7d\u6a21\u578b";
-      asrModel.append(option);
-      asrModel.disabled = true;
-      deleteAsrModelButton.disabled = true;
-    } else {
-      for (const model of downloaded) {
-        const option = document.createElement("option");
-        option.value = model.id;
-        option.textContent = asrModelOptionLabel(model);
-        asrModel.append(option);
-      }
-      asrModel.disabled = false;
-      asrModel.value = downloaded.some((model) => model.id === savedModel) ? savedModel : downloaded[0].id;
-      deleteAsrModelButton.disabled = false;
-      saveAsrSettings();
-    }
-
-    const missing = result.models.filter((model) => !model.downloaded);
-    downloadAsrModel.innerHTML = "";
-    for (const model of missing.length ? missing : result.models) {
+    for (const model of models) {
       const option = document.createElement("option");
       option.value = model.id;
-      option.textContent = missing.length ? asrModelOptionLabel(model) : `${model.label} \u5df2\u4e0b\u8f7d`;
-      option.disabled = !missing.length;
-      downloadAsrModel.append(option);
+      option.textContent = asrModelOptionLabel(model);
+      asrModel.append(option);
     }
-    const recommendedMissing = missing.find((model) => model.recommended);
-    if (recommendedMissing) {
-      downloadAsrModel.value = recommendedMissing.id;
-    }
-    downloadAsrButton.disabled = downloadAsrModel.disabled || missing.length === 0;
-    updateAsrSelectionStatus(downloaded.length);
+    asrModelStatus.textContent = models.length ? "" : "未找到可用模型，请刷新列表。";
+    restoreWhisperSelection(preferredWhisperId, { preferLocal });
   } catch (error) {
+    if (request !== whisperListRequest) return;
     asrModelStatus.textContent = formatFetchError(error);
-    deleteAsrModelButton.disabled = true;
+    asrModelCheckFailed = true;
+    updateAsrSelectionStatus();
   }
 }
 
 async function deleteSelectedAsrModel() {
   resetWhisperDownloadStatus();
   const model = asrModel.value;
-  if (!model) {
+  if (!whisperModelReady() || whisperModelBusy) {
     asrModelStatus.textContent = "\u6ca1\u6709\u53ef\u5220\u9664\u7684\u672c\u5730\u6a21\u578b";
     return;
   }
@@ -6093,9 +6450,8 @@ async function deleteSelectedAsrModel() {
   }
 
   resetDeleteAsrConfirm();
-  deleteAsrModelButton.disabled = true;
-  downloadAsrButton.disabled = true;
-  refreshAsrModelsButton.disabled = true;
+  whisperModelBusy = true;
+  updateAsrSelectionStatus();
   const controller = beginUtilityProgress(`Whisper ${model}`, `\u6b63\u5728\u5220\u9664\u672c\u5730\u6a21\u578b ${model}`, 20, 70);
   asrModelStatus.textContent = `\u6b63\u5728\u5220\u9664 ${model}`;
 
@@ -6112,9 +6468,7 @@ async function deleteSelectedAsrModel() {
     }
 
     finishUtilityProgress(`Whisper ${model}`, result.deleted ? "\u672c\u5730\u6a21\u578b\u5df2\u5220\u9664" : "\u672c\u5730\u6a21\u578b\u4e0d\u5b58\u5728", true);
-    asrModelStatus.textContent = result.deleted ? `${model} \u5df2\u5220\u9664` : `${model} \u672a\u68c0\u6d4b\u5230\u672c\u5730\u6a21\u578b`;
-    await refreshAsrModels();
-    saveAsrSettings();
+    preferredWhisperId = "";
   } catch (error) {
     if (isAbortError(error)) {
       asrModelStatus.textContent = text.cancelled;
@@ -6125,10 +6479,10 @@ async function deleteSelectedAsrModel() {
     asrModelStatus.textContent = message;
     finishUtilityProgress(`Whisper ${model}`, message, false);
   } finally {
-    refreshAsrModelsButton.disabled = false;
-    // Recompute model list and button states from the server instead of
-    // blindly re-enabling controls (state is unknown after a failure).
     await refreshAsrModels();
+    whisperModelBusy = false;
+    updateAsrSelectionStatus();
+    if (whisperModelReady()) saveAsrSettings();
   }
 }
 
@@ -6138,8 +6492,8 @@ function resetWhisperDownloadStatus() {
 }
 
 async function downloadSelectedAsrModel() {
-  if (downloadAsrButton.disabled) return;
-  const model = downloadAsrModel.value;
+  if (downloadAsrButton.disabled || whisperModelBusy || whisperModelReady()) return;
+  const model = asrModel.value;
   const title = "Whisper " + model;
   if (!model || activeTaskController || batchActive) {
     setState(whisperDownloadStatus, !model ? "请先选择要下载的模型" : "请等当前任务完成或停止后再下载", "error");
@@ -6147,58 +6501,30 @@ async function downloadSelectedAsrModel() {
   }
 
   // The same weights work on CPU and CUDA. Check GPU readiness at recognition time.
-  const preparing = "正在准备识别环境，首次使用可能需要几分钟。";
-  const showProgress = ({ detail, bytes, totalBytes, percent }) => {
-    const transferring = bytes > 0 && totalBytes > 0;
-    downloadAsrButton.textContent = transferring ? "下载中 " + Math.round(percent) + "%" : "准备中…";
-    const status = transferring ? "已下载 " + formatBytes(bytes) + " / " + formatBytes(totalBytes) : detail;
-    setState(whisperDownloadStatus, title + " · " + status);
-  };
-  downloadAsrButton.disabled = true;
-  downloadAsrModel.disabled = true;
-  refreshAsrModelsButton.disabled = true;
-  deleteAsrModelButton.disabled = true;
-  showProgress({ detail: preparing });
-  const controller = beginUtilityProgress(title, preparing, 0, 0, showProgress);
-  let completed = false;
-  try {
-    const response = await fetch("/api/asr-models/download", {
-      method: "POST",
-      headers: getTaskHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        model,
-        device: normalizeAsrDevice(asrDevice.value),
-        computeType: normalizeAsrComputeType(asrComputeType.value)
-      }),
-      signal: controller.signal
-    });
-    const result = await response.json();
-    if (!response.ok || !result.ok) {
-      throw new Error(result.error || "模型服务未返回成功结果");
+  preferredWhisperId = model;
+  return startDownload({
+    buttons: [downloadAsrButton], status: whisperDownloadStatus, title,
+    picker: asrModel, modelId: model, preparing: title + " · 正在准备识别环境，首次使用可能需要几分钟。",
+    url: "/api/asr-models/download", payload: {
+      model, device: normalizeAsrDevice(asrDevice.value), computeType: normalizeAsrComputeType(asrComputeType.value)
+    },
+    setBusy(busy) {
+      whisperModelBusy = busy;
+      downloadAsrButton.textContent = "下载";
+      updateAsrSelectionStatus();
+    },
+    async success(result) {
+      if (!result.ok) throw new Error("模型服务未返回成功结果");
+      await refreshAsrModels(result.models);
+      if (asrModel.value !== model || !whisperModelReady()) {
+        setState(whisperDownloadStatus, title + " 已下载，请刷新模型列表后选择。");
+        return;
+      }
+      saveAsrSettings();
+      const recovery = result.retryCount > 0 ? `，自动重试 ${result.retryCount} 次后校验通过` : "";
+      setState(whisperDownloadStatus, title + " 已下载并选为识别模型" + recovery, "ok");
     }
-    completed = true;
-    if (controller === activeTaskController) finishUtilityProgress(title, "模型下载完成", true);
-    await refreshAsrModels(result.models);
-    asrModel.value = result.model;
-    if (asrModel.value !== model) {
-      setState(whisperDownloadStatus, title + " 已下载，请刷新模型列表后选择。");
-      return;
-    }
-    updateAsrSelectionStatus();
-    saveAsrSettings();
-    setState(whisperDownloadStatus, title + " 已下载并选为识别模型", "ok");
-  } catch (error) {
-    const cancelled = controller.signal.aborted || error.name === "AbortError";
-    const message = cancelled ? "下载已停止，可重新下载以继续。" : "下载失败：" + formatFetchError(error);
-    setState(whisperDownloadStatus, title + " · " + message, cancelled ? "" : "error");
-    if (controller === activeTaskController) finishUtilityProgress(cancelled ? text.cancelled : title, message, false);
-  } finally {
-    downloadAsrModel.disabled = false;
-    downloadAsrButton.disabled = downloadAsrModel.selectedOptions[0]?.disabled === true;
-    downloadAsrButton.textContent = completed ? "下载" : "重试";
-    refreshAsrModelsButton.disabled = false;
-    deleteAsrModelButton.disabled = asrModel.disabled;
-  }
+  });
 }
 
 async function installDenoiseDependency() {
@@ -6217,16 +6543,12 @@ async function installDenoiseDependency() {
   installDenoiseButton.disabled = true;
   const controller = beginUtilityProgress("MDX-Net", "\u6b63\u5728\u5b89\u88c5 audio-separator\uff0c\u8bf7\u7a0d\u5019", 12, 88);
   denoiseStatus.textContent = "MDX-Net \u72b6\u6001\uff1a\u6b63\u5728\u5b89\u88c5";
-  asrModelStatus.textContent = "\u6b63\u5728\u5b89\u88c5 audio-separator\uff0c\u8bf7\u7a0d\u5019";
   try {
     const response = await fetch("/api/denoise-install", { method: "POST", signal: controller.signal });
     const result = await response.json();
     if (!response.ok) {
       throw new Error(result.error || "MDX-Net \u5b89\u88c5\u5931\u8d25");
     }
-    asrModelStatus.textContent = result.alreadyInstalled
-      ? "audio-separator \u5df2\u5b89\u88c5\uff0c\u53ef\u4ee5\u4f7f\u7528 MDX-Net"
-      : "audio-separator \u5b89\u88c5\u5b8c\u6210\uff0c\u53ef\u4ee5\u4f7f\u7528 MDX-Net";
     asrDenoiseMode.value = "mdx-net";
     denoiseInstalled = true;
     denoiseStatus.textContent = "MDX-Net \u72b6\u6001\uff1a\u5df2\u5b89\u88c5";
@@ -6236,13 +6558,11 @@ async function installDenoiseDependency() {
   } catch (error) {
     if (isAbortError(error)) {
       denoiseStatus.textContent = "MDX-Net \u72b6\u6001\uff1a\u5df2\u505c\u6b62";
-      asrModelStatus.textContent = text.cancelled;
       finishUtilityProgress(text.cancelled, "audio-separator \u5b89\u88c5\u5df2\u505c\u6b62", false);
       return;
     }
     const message = formatFetchError(error);
-    denoiseStatus.textContent = "MDX-Net \u72b6\u6001\uff1a\u5b89\u88c5\u5931\u8d25";
-    asrModelStatus.textContent = message;
+    denoiseStatus.textContent = `MDX-Net 安装失败，${message}`;
     finishUtilityProgress("MDX-Net", message, false);
   } finally {
     installDenoiseButton.disabled = false;
@@ -6250,8 +6570,7 @@ async function installDenoiseDependency() {
 }
 
 function updateDenoiseUi() {
-  const cohere = Boolean(asrChineseEngine && asrChineseEngine.value === "cohere");
-  const enabled = !cohere && asrDenoiseMode.value === "mdx-net";
+  const enabled = usesWhisper() && asrDenoiseMode.value === "mdx-net";
   denoiseAction.classList.toggle("hidden", !enabled);
 }
 
@@ -6290,8 +6609,9 @@ async function refreshDenoiseStatus() {
       : "MDX-Net \u72b6\u6001\uff1a\u672a\u5b89\u88c5";
   } catch (error) {
     denoiseInstalled = false;
-    denoiseStatus.textContent = `MDX-Net \u72b6\u6001\uff1a${formatFetchError(error)}`;
+    denoiseStatus.textContent = `MDX-Net 状态：${formatFetchError(error)}`;
   }
+  renderEnvironment();
 }
 
 async function refreshLlmModels() {
@@ -6438,6 +6758,9 @@ async function validateDenoiseSelection() {
 }
 
 async function refreshCudaStatus() {
+  if (installingCuda) return latestCudaStatus;
+  checkingCuda = true;
+  renderEnvironment();
   cudaStatus.textContent = "\u6b63\u5728\u68c0\u67e5 CUDA \u548c NVIDIA \u663e\u5361";
   headerGpuStatus.textContent = "\u68c0\u6d4b\u4e2d";
   headerCudaStatus.textContent = "\u68c0\u6d4b\u4e2d";
@@ -6456,7 +6779,6 @@ async function refreshCudaStatus() {
       cudaStatus.textContent = result.cudaRuntimeMessage;
       headerGpuStatus.textContent = "\u4e0d\u9002\u7528";
       headerCudaStatus.textContent = "\u4e0d\u9002\u7528";
-      updateRuntimeCardTone(result);
       return result;
     }
     const parts = [];
@@ -6475,22 +6797,30 @@ async function refreshCudaStatus() {
         ? result.cudaVersion || "\u5df2\u5b89\u88c5"
         : `\u4e0d\u5339\u914d\uff0c\u9700\u5b89\u88c5 CUDA 12 \u8fd0\u884c\u5e93`
       : "\u672a\u5b89\u88c5";
-    updateRuntimeCardTone(result);
     installCudaButton.disabled = (result.cudaInstalled && result.cudaRuntimeReady) || !result.hasNvidiaGpu;
     headerInstallCudaButton.disabled = (result.cudaInstalled && result.cudaRuntimeReady) || !result.hasNvidiaGpu;
     installCudaButton.title = result.hasNvidiaGpu ? "\u4e3a\u672c\u7a0b\u5e8f\u7684 Python \u73af\u5883\u5b89\u88c5 CUDA 12 \u8fd0\u884c\u5e93\uff0c\u4e0d\u4fee\u6539\u7cfb\u7edf CUDA" : "\u672a\u68c0\u6d4b\u5230 NVIDIA \u663e\u5361";
     headerInstallCudaButton.title = installCudaButton.title;
+    if (result.cudaRuntimeReady) {
+      cudaTransferState = { phase: "idle" };
+    } else if (["idle", "done", "cached"].includes(cudaTransferState.phase)) {
+      cudaTransferState = result.download?.bytes
+        ? { ...result.download, phase: result.download.bytes === result.download.totalBytes ? "cached" : "stopped" }
+        : { phase: "idle" };
+    }
+    renderCudaTransfer(false);
     return result;
   } catch (error) {
     latestCudaStatus = null;
     cudaStatus.textContent = formatFetchError(error);
     headerGpuStatus.textContent = "\u68c0\u6d4b\u5931\u8d25";
     headerCudaStatus.textContent = "\u68c0\u6d4b\u5931\u8d25";
-    updateRuntimeCardTone(null);
     installCudaButton.disabled = true;
     headerInstallCudaButton.disabled = true;
     return null;
   } finally {
+    checkingCuda = false;
+    renderEnvironment();
     checkCudaButton.disabled = false;
     headerCheckCudaButton.disabled = false;
   }
@@ -6506,58 +6836,163 @@ function applyCudaSupportUi(supported) {
     if (!option) {
       continue;
     }
-    option.hidden = !supported;
-    option.disabled = !supported;
-    if (!supported && select.value === "cuda") {
+    const unavailable = !supported || (select === asrDevice && isCohereAsrSelectedAndSupported());
+    option.hidden = option.disabled = unavailable;
+    if (unavailable && select.value === "cuda") {
       select.value = "auto";
       select.dispatchEvent(new Event("change"));
     }
   }
 }
 
+function cudaPhaseText(phase) {
+  return ({
+    cached: "已缓存，待校验", prepare: "准备下载", download: "下载中", retry: "自动续传", verify: "正在校验",
+    install: "安装中", check: "检测中", paused: "已暂停", stopped: "已停止",
+    failed: "未完成", done: "已就绪"
+  })[phase] || "CUDA";
+}
+
+function cudaSize(bytes) {
+  return bytes >= 1024 ** 3 ? (bytes / 1024 ** 3).toFixed(2) + " GB" : formatBytes(bytes || 0);
+}
+
+function renderCudaTransfer(dock = true) {
+  const { phase, bytes = 0, totalBytes = 0, speed, label, detail, retries, fileBytes, fileTotalBytes } = cudaTransferState;
+  const locked = phase === "install" || phase === "check";
+  const canPause = installingCuda && !locked;
+  const resumable = ["paused", "stopped", "failed"].includes(phase);
+  const title = cudaPhaseText(phase);
+  const percent = totalBytes ? Math.min(100, Math.floor(bytes * 100 / totalBytes)) : 0;
+  const amount = totalBytes ? `${cudaSize(bytes)} / ${cudaSize(totalBytes)}` : "";
+  const rate = phase === "download" && speed > 0 ? cudaSize(speed) + "/s" : "";
+  const file = fileTotalBytes && (canPause || resumable)
+    ? `${label}（${cudaSize(fileBytes)} / ${cudaSize(fileTotalBytes)}）` : "";
+  const action = phase === "failed" ? "重试" : resumable ? "继续" : "暂停";
+  const busy = cudaControlPending || locked;
+  const available = latestCudaStatus?.hasNvidiaGpu && !cudaReady();
+  if (phase !== "idle" && latestCudaStatus?.hasNvidiaGpu) {
+    cudaStatus.textContent = latestCudaStatus.gpuName || "已检测到 NVIDIA 显卡";
+  }
+  installCudaButton.textContent = locked ? title : canPause || resumable ? action : cudaReady() ? "已安装" : phase === "cached" ? "校验并安装" : "安装 CUDA";
+  headerInstallCudaButton.textContent = locked ? title : canPause || resumable ? action + " CUDA" : cudaReady() ? "CUDA 已就绪" : "安装 CUDA";
+  installCudaButton.disabled = headerInstallCudaButton.disabled = busy || (!canPause && !available);
+  if (canPause || resumable) {
+    installCudaButton.title = headerInstallCudaButton.title = action + " CUDA 下载，保留已下载的文件";
+  }
+  for (const stop of [cudaStopButton, headerCudaStopButton]) {
+    stop.classList.toggle("hidden", !canPause);
+    stop.disabled = cudaControlPending;
+  }
+  checkCudaButton.disabled = headerCheckCudaButton.disabled = installingCuda;
+  syncDownloadButtons();
+  cudaTransfer.classList.toggle("hidden", phase === "idle");
+  cudaTransfer.dataset.phase = phase;
+  cudaTransferTitle.textContent = [title, file].filter(Boolean).join(" · ");
+  cudaTransferPercent.textContent = totalBytes ? percent + "%" : "";
+  cudaTransferBar.value = percent;
+  cudaTransferBar.hidden = !totalBytes;
+  cudaTransferInfo.textContent = [amount, rate, retries ? `自动重试 ${retries} 次` : ""].filter(Boolean).join(" · ");
+  const note = phase === "cached" ? "已找到三个组件，将先校验本地文件，再离线安装。"
+    : phase === "download" ? "连接中断会自动续传，暂停或停止均保留进度。"
+    : phase === "paused" || phase === "stopped" ? "已保留进度，点击「继续」从断点下载。"
+      : detail || "";
+  if (cudaTransferNote.textContent !== note) cudaTransferNote.textContent = note;
+  if (!dock) return;
+
+  renderDownloadDock(action, canPause, resumable, busy);
+  taskName.textContent = "CUDA 运行库";
+  taskStatus.textContent = title + (totalBytes && !locked && phase !== "done" ? " " + percent + "%" : "");
+  taskDetail.textContent = phase === "download" || resumable && phase !== "failed"
+    ? [label, amount, rate].filter(Boolean).join(" · ") || note : note;
+  taskDetail.title = taskDetail.textContent;
+  progressBar.style.width = percent + "%";
+  renderEnvironment();
+}
+
+function cudaPrimaryAction() {
+  if (installingCuda) return interruptCuda("pause");
+  return installCudaToolkit();
+}
+
+async function interruptCuda(action) {
+  if (!installingCuda || cudaControlPending || ["install", "check"].includes(cudaTransferState.phase)) return;
+  const taskId = activeTaskId;
+  const pending = cudaInstallPromise;
+  cudaControlPending = true;
+  renderCudaTransfer();
+  try {
+    const response = await fetch("/api/tasks/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ taskId, cudaAction: action })
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "控制请求失败，请重试。");
+    // The original POST resolves only after the server has closed the part file.
+    await pending;
+  } catch (error) {
+    if (activeTaskId === taskId) appendTaskLogLine(formatFetchError(error));
+  } finally {
+    cudaControlPending = false;
+    if (activeTaskId === taskId) renderCudaTransfer();
+  }
+}
+
 async function installCudaToolkit() {
-  const confirmed = await showAppConfirm({
-    title: "\u5b89\u88c5 CUDA 12 \u8fd0\u884c\u5e93",
-    message: "\u5c06\u4e3a\u672c\u7a0b\u5e8f\u7684 Python \u73af\u5883\u5b89\u88c5 faster-whisper \u9700\u8981\u7684 CUDA 12 \u8fd0\u884c\u5e93\u3002",
-    detail: "\u8fd9\u4e0d\u4f1a\u5378\u8f7d\u6216\u4fee\u6539\u7cfb\u7edf\u5df2\u6709 CUDA\uff0c\u5176\u4ed6\u7a0b\u5e8f\u4f9d\u7136\u53ef\u4ee5\u4f7f\u7528\u81ea\u5df1\u9700\u8981\u7684 CUDA \u7248\u672c\u3002",
-    primaryText: "\u5f00\u59cb\u5b89\u88c5",
-    secondaryText: "\u53d6\u6d88",
-    tone: "warning"
-  });
-  if (!confirmed) {
+  if (activeTaskController || batchActive) {
+    cudaStatus.textContent = "请等当前任务完成或停止后再安装 CUDA。";
     return;
   }
+  if (!["paused", "stopped", "failed"].includes(cudaTransferState.phase)) {
+    const size = latestCudaStatus?.download?.totalBytes;
+    const confirmed = await showAppConfirm({
+      title: "安装 CUDA 12 运行库",
+      message: cudaTransferState.phase === "cached" ? "已找到 NVRTC、cuBLAS 和 cuDNN。将先校验缓存，缺失或损坏的组件会重新下载。"
+        : size ? `下载 NVRTC、cuBLAS 和 cuDNN，共约 ${cudaSize(size)}。校验通过后自动安装。`
+        : "将为本程序的 Python 环境安装 CUDA 12 运行库。",
+      detail: "只安装到应用环境，保留系统原有 CUDA。下载时可暂停或停止，进度会保留。离线安装开始后请等待完成。",
+      primaryText: "开始安装", secondaryText: "取消", tone: "warning"
+    });
+    if (!confirmed || activeTaskController || batchActive) return;
+  }
+  installingCuda = true;
+  const { bytes = 0, totalBytes = latestCudaStatus?.download?.totalBytes } = cudaTransferState;
+  cudaTransferState = { phase: "prepare", bytes, totalBytes, detail: "正在检查已下载的组件…" };
+  const controller = beginUtilityProgress("CUDA 运行库", cudaTransferState.detail, 0, 0, progress => {
+    if (progress.source !== "cuda" || progress.terminal) return;
+    cudaTransferState = progress;
+    renderCudaTransfer();
+  });
+  renderCudaTransfer();
+  cudaInstallPromise = runCudaInstall(controller);
+  return cudaInstallPromise;
+}
 
-  installCudaButton.disabled = true;
-  headerInstallCudaButton.disabled = true;
-  const controller = beginUtilityProgress("CUDA \u8fd0\u884c\u5e93", "\u6b63\u5728\u5b89\u88c5 CUDA 12 \u8fd0\u884c\u5e93", 18, 82);
-  cudaStatus.textContent = "\u6b63\u5728\u5b89\u88c5 CUDA 12 \u8fd0\u884c\u5e93";
+async function runCudaInstall(controller) {
+  let result;
   try {
     const response = await fetch("/api/cuda-install", { method: "POST", headers: getTaskHeaders(), signal: controller.signal });
-    const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || "CUDA \u5b89\u88c5\u542f\u52a8\u5931\u8d25");
-    }
-    const refreshed = await refreshCudaStatus();
-    const ok = Boolean(result.status?.cudaRuntimeReady || refreshed?.cudaRuntimeReady);
-    const message = ok
-      ? "\u53ef\u7528\u7684 CUDA 12 \u8fd0\u884c\u5e93\u5df2\u5c31\u7eea"
-      : "\u5df2\u6267\u884c CUDA \u5b89\u88c5\uff0c\u4f46\u5c1a\u672a\u68c0\u6d4b\u5230 faster-whisper \u9700\u8981\u7684 CUDA 12 \u8fd0\u884c\u5e93";
-    cudaStatus.textContent = message;
-    finishUtilityProgress("CUDA \u8fd0\u884c\u5e93", message, ok);
-  } catch (error) {
-    if (isAbortError(error)) {
-      cudaStatus.textContent = text.cancelled;
-      finishUtilityProgress(text.cancelled, "CUDA 12 \u8fd0\u884c\u5e93\u5b89\u88c5\u5df2\u505c\u6b62", false);
-      installCudaButton.disabled = false;
-      headerInstallCudaButton.disabled = false;
+    result = await response.json();
+    if (result.phase === "paused" || result.phase === "stopped") {
+      cudaTransferState = { ...cudaTransferState, ...result.progress, phase: result.phase };
       return;
     }
-    const message = formatFetchError(error);
-    cudaStatus.textContent = message;
-    finishUtilityProgress("CUDA \u8fd0\u884c\u5e93", message, false);
-    installCudaButton.disabled = false;
-    headerInstallCudaButton.disabled = false;
+    if (!response.ok || !result.status?.cudaRuntimeReady) throw new Error(result.error || "CUDA 运行库未通过检测。");
+    latestCudaStatus = result.status;
+    cudaTransferState = { phase: "done", bytes: cudaTransferState.totalBytes, totalBytes: cudaTransferState.totalBytes,
+      retries: cudaTransferState.retries, detail: "CUDA 12 运行库已就绪。" };
+    cudaStatus.textContent = result.status.gpuName || "NVIDIA CUDA 可用";
+    headerCudaStatus.textContent = result.status.cudaVersion || "已就绪";
+  } catch (error) {
+    cudaTransferState = { ...cudaTransferState, ...result?.progress, phase: "failed", detail: formatFetchError(error) };
+  } finally {
+    installingCuda = false;
+    cudaControlPending = false;
+    cudaInstallPromise = null;
+    const ownsDock = activeTaskController === controller;
+    if (ownsDock) endTask(controller);
+    renderCudaTransfer(ownsDock);
+    renderEnvironment();
   }
 }
 
@@ -6813,63 +7248,62 @@ function isCohereAsrSelectedAndSupported() {
   );
 }
 
-function renderCohereAsrOptions() {
-  if (!cohereAsrModel) {
-    return;
-  }
+function cohereModelName(model) {
+  return model?.label?.split("（")[0].replace(/^Cohere Transcribe 2\.0\s*/, "") || "Transcribe 2.0";
+}
+
+function renderCohereAsrOptions({ preferLocal = false } = {}) {
   const models = getCohereAsrModels();
-  if (!models.length) {
-    return;
-  }
-  const wanted = getSelectedCohereAsrModelId();
-  cohereAsrModel.innerHTML = models
-    .map((model) => {
-      const tags = [formatLocalLlmSize(model.bytes), model.recommended ? "推荐本机" : "", model.downloaded ? "已下载" : ""].filter(Boolean).join("，");
-      return `<option value="${escapeHtml(model.id)}">${escapeHtml(model.label)}（${escapeHtml(tags)}）</option>`;
-    })
-    .join("");
-  const fallback = models.find((model) => model.recommended) || models[0];
-  cohereAsrModel.value = models.some((model) => model.id === wanted) ? wanted : fallback.id;
+  if (!models.length) return;
+  const selected = chooseAsrModel(models, savedCohereAsrModelId, { preferLocal });
+  cohereAsrModel.innerHTML = models.map(model => {
+    const state = model.downloaded ? "已下载" : model.partialBytes ? "部分下载" : "未下载";
+    const label = [cohereModelName(model), formatLocalLlmSize(model.bytes), model.recommended ? "推荐" : "", state]
+      .filter(Boolean).join(" · ");
+    return `<option value="${escapeHtml(model.id)}">${escapeHtml(label)}</option>`;
+  }).join("");
+  cohereAsrModel.value = selected.id;
   savedCohereAsrModelId = cohereAsrModel.value;
 }
 
 function renderCohereAsrStatus() {
-  if (!cohereAsrStatus) {
-    return;
-  }
+  updateStudioChromeSummaries();
   const model = getCohereAsrModelInfo();
-  if (latestCohereAsrStatus?.runtime?.supported === false || !model) {
-    cohereAsrStatus.textContent = latestCohereAsrStatus ? "Cohere 语音模型：本机平台暂不支持" : "Cohere 语音模型：正在检查";
-    if (downloadCohereAsrButton) {
-      downloadCohereAsrButton.disabled = true;
-    }
-    if (deleteCohereAsrButton) {
-      deleteCohereAsrButton.disabled = true;
-    }
+  const runtime = latestCohereAsrStatus?.runtime;
+  const unsupported = runtime?.supported === false;
+  const busy = cohereAsrDownloadInProgress;
+  cohereAsrModel.disabled = busy || unsupported || !model;
+  refreshCohereAsrButton.disabled = busy;
+  if (unsupported || !model) {
+    cohereAsrStatus.textContent = !latestCohereAsrStatus ? "正在检查本机模型…" :
+      unsupported ? "当前平台暂不支持 Cohere。" : "未找到可用模型，请刷新列表。";
+    downloadCohereAsrButton.disabled = deleteCohereAsrButton.disabled = true;
+    downloadCohereAsrButton.hidden = deleteCohereAsrButton.hidden = true;
     return;
   }
-  const runtimeInstalled = Boolean(latestCohereAsrStatus?.runtime?.installed);
-  const download = cohereAsrDownloadState(model, runtimeInstalled);
-  if (!cohereAsrDownloadInProgress) {
-    const partial = model.partialBytes > 0 && !model.downloaded ? `，已下载 ${formatLocalLlmSize(model.partialBytes)}，可继续` : "";
-    const backendTag = latestCohereAsrStatus?.runtime?.preferredBackend === "metal"
-      ? "Apple Metal GPU"
-      : latestCohereAsrStatus?.runtime?.preferredBackend?.startsWith("vulkan:")
-        ? "Vulkan GPU"
-        : "CPU";
-    cohereAsrStatus.textContent = !model.downloaded
-      ? `${model.label}：未下载（${formatLocalLlmSize(model.bytes)}${partial}）。${model.description}${model.memoryHint ? ` ${model.memoryHint}。` : ""}`
-      : runtimeInstalled
-        ? `${model.label}：已就绪（${backendTag}）。${model.description}`
-        : `${model.label}：已下载，CrispASR 引擎尚未安装（约 ${formatLocalLlmSize(latestCohereAsrStatus?.runtime?.missingDownloadBytes || latestCohereAsrStatus?.runtime?.downloadBytes || 0)}）。`;
+  const download = cohereAsrDownloadState(model, runtime?.installed);
+  downloadCohereAsrButton.hidden = !download.needed;
+  downloadCohereAsrButton.disabled = busy || !download.needed;
+  downloadCohereAsrButton.textContent = busy ? (model.downloaded ? "安装中…" : "下载中…") : download.label;
+  deleteCohereAsrButton.hidden = !model.downloaded && !model.partialBytes;
+  deleteCohereAsrButton.disabled = busy || deleteCohereAsrButton.hidden;
+  deleteCohereAsrButton.textContent = model.downloaded ? "删除模型" : "删除残留文件";
+  if (busy) {
+    restoreDownloadControls(downloadCohereAsrButton);
+    return;
   }
-  if (downloadCohereAsrButton) {
-    downloadCohereAsrButton.disabled = cohereAsrDownloadInProgress || !download.needed;
-    downloadCohereAsrButton.textContent = download.label;
-  }
-  if (deleteCohereAsrButton) {
-    deleteCohereAsrButton.disabled = cohereAsrDownloadInProgress || (!model.downloaded && !model.partialBytes);
-  }
+  const hint = {
+    "cohere-2-q5_k": "适合独立显卡或 Apple Silicon，优先考虑识别精度。",
+    "cohere-2-q4_k": "显存占用较低，适合集成显卡。",
+    "cohere-2-nano-q8_0": "轻量版本，适合在 CPU 上识别。"
+  }[model.id] || model.description;
+  const state = model.downloaded
+    ? runtime?.installed ? "模型与引擎已就绪。" : "还需安装 CrispASR 引擎。"
+    : model.partialBytes ? `已下载 ${formatLocalLlmSize(model.partialBytes)}，可继续下载。`
+      : runtime?.installed ? "" : "下载模型时会一并安装 CrispASR 引擎。";
+  cohereAsrStatus.classList.remove("error");
+  cohereAsrStatus.textContent = state + (hint || "");
+  restoreDownloadControls(downloadCohereAsrButton, !download.needed);
 }
 
 async function refreshCohereAsrStatus() {
@@ -6879,8 +7313,9 @@ async function refreshCohereAsrStatus() {
     if (!response.ok) {
       throw new Error(result.error || "Cohere 引擎检测失败");
     }
+    const preferLocal = !getCohereAsrModels().length;
     latestCohereAsrStatus = result;
-    renderCohereAsrOptions();
+    renderCohereAsrOptions({ preferLocal });
     renderCohereAsrStatus();
     return result;
   } catch (error) {
@@ -6892,10 +7327,16 @@ async function refreshCohereAsrStatus() {
 }
 
 async function downloadCohereAsr(targetModelId = "") {
+  if (activeTaskController || batchActive) {
+    setState(cohereAsrStatus, "请等当前任务完成或停止后再下载", "error");
+    return false;
+  }
   if (!latestCohereAsrStatus) {
     await refreshCohereAsrStatus();
   }
-  const model = getCohereAsrModelInfo(targetModelId || getSelectedCohereAsrModelId());
+  const model = targetModelId
+    ? getCohereAsrModels().find(item => item.id === targetModelId)
+    : getCohereAsrModelInfo();
   if (!model || cohereAsrDownloadInProgress) {
     return false;
   }
@@ -6916,31 +7357,17 @@ async function downloadCohereAsr(targetModelId = "") {
   if (!confirmed) {
     return false;
   }
-  cohereAsrDownloadInProgress = true;
-  renderCohereAsrStatus();
-  const engineOnly = model.downloaded;
-  const controller = beginUtilityProgress("Cohere 识别", engineOnly ? "正在安装 CrispASR 引擎" : `正在下载 ${model.label}`, 1, 1);
-  try {
-    const response = await fetch("/api/crisp-asr/download", {
-      method: "POST",
-      headers: getTaskHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ modelId: model.id }),
-      signal: controller.signal
-    });
-    const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || "Cohere 语音模型下载失败");
-    }
-    finishUtilityProgress("Cohere 识别", engineOnly ? "CrispASR 引擎安装完成" : `${model.label} 下载完成`, true);
-    return true;
-  } catch (error) {
-    const message = isAbortError(error) ? "Cohere 下载已停止，下次可以继续" : formatFetchError(error);
-    finishUtilityProgress(isAbortError(error) ? text.cancelled : "Cohere 识别", message, false);
-    return false;
-  } finally {
-    cohereAsrDownloadInProgress = false;
-    await refreshCohereAsrStatus();
-  }
+  return startDownload({
+    buttons: [downloadCohereAsrButton], status: cohereAsrStatus, title: "Cohere 识别",
+    picker: cohereAsrModel, modelId: model.id,
+    url: "/api/crisp-asr/download", payload: { modelId: model.id },
+    setBusy(busy) {
+      cohereAsrDownloadInProgress = busy;
+      renderCohereAsrStatus();
+    },
+    refresh: refreshCohereAsrStatus,
+    complete: model.downloaded ? "CrispASR 引擎安装完成" : model.label + " 下载完成"
+  });
 }
 
 async function deleteCohereAsr() {
@@ -6974,6 +7401,7 @@ async function deleteCohereAsr() {
       cohereAsrStatus.textContent = formatFetchError(error);
     }
   }
+  forgetDownload(downloadCohereAsrButton);
   await refreshCohereAsrStatus();
 }
 
@@ -7082,8 +7510,11 @@ function renderLocalLlmStatus() {
     downloadLocalLlmButton.textContent = download.label;
   }
   if (deleteLocalLlmButton) {
-    deleteLocalLlmButton.disabled = localLlmDownloadInProgress || (!model.downloaded && !model.partialBytes);
+    deleteLocalLlmButton.hidden = !model.downloaded && !model.partialBytes;
+    deleteLocalLlmButton.disabled = localLlmDownloadInProgress || deleteLocalLlmButton.hidden;
+    deleteLocalLlmButton.textContent = model.downloaded ? "删除模型" : "删除残留文件";
   }
+  restoreDownloadControls(downloadLocalLlmButton, !download.needed);
 }
 
 function getLocalLlmConfigProblem(modelId) {
@@ -7143,31 +7574,18 @@ async function downloadLocalLlm() {
   if (!confirmed) {
     return false;
   }
-  localLlmDownloadInProgress = true;
-  renderLocalLlmStatus();
-  const engineOnly = model.downloaded;
-  const controller = beginUtilityProgress("本地模型", engineOnly ? "正在安装推理引擎" : `正在下载 ${model.label}`, 1, 1);
-  try {
-    const response = await fetch("/api/local-llm/download", {
-      method: "POST",
-      headers: getTaskHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ modelId: model.id }),
-      signal: controller.signal
-    });
-    const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || "本地模型下载失败");
-    }
-    finishUtilityProgress("本地模型", engineOnly ? "推理引擎安装完成" : `${model.label} 下载完成`, true);
-    return true;
-  } catch (error) {
-    const message = isAbortError(error) ? "本地模型下载已停止，下次可以继续" : formatFetchError(error);
-    finishUtilityProgress(isAbortError(error) ? text.cancelled : "本地模型", message, false);
-    return false;
-  } finally {
-    localLlmDownloadInProgress = false;
-    await refreshLocalLlmStatus();
-  }
+  return startDownload({
+    buttons: [downloadLocalLlmButton], status: localLlmStatus, title: "本地翻译模型",
+    picker: localLlmModel, modelId: model.id,
+    url: "/api/local-llm/download", payload: { modelId: model.id },
+    setBusy(busy) {
+      localLlmDownloadInProgress = busy;
+      localLlmModel.disabled = busy;
+      renderLocalLlmStatus();
+    },
+    refresh: refreshLocalLlmStatus,
+    complete: model.downloaded ? "推理引擎安装完成" : model.label + " 下载完成"
+  });
 }
 
 async function deleteLocalLlm() {
@@ -7201,6 +7619,7 @@ async function deleteLocalLlm() {
       localLlmStatus.textContent = formatFetchError(error);
     }
   }
+  forgetDownload(downloadLocalLlmButton);
   await refreshLocalLlmStatus();
 }
 
@@ -7512,9 +7931,9 @@ function initStudioShellUi() {
     openModelSettings(activeWorkflowStep === "translate" ? "llm" : "asr");
   });
 
-  envHealthButton?.addEventListener("click", () => {
-    openModelSettings("runtime");
-  });
+  envHealthButton.addEventListener("click", () => openModelSettings("runtime"));
+  runtimeAsrAction.addEventListener("click", () => openRequirement(recognitionRequirement()));
+  stepEnvironmentAction.addEventListener("click", () => openRequirement(stepRequirement()));
 
   for (const tabBtn of dockTabs || []) {
     tabBtn.addEventListener("click", () => {
@@ -8045,13 +8464,11 @@ function updateLiveSubtitlePreviews() {
 }
 
 function updateStudioChromeSummaries() {
-  const engineVal = asrChineseEngine?.value || "whisper";
-  const asrLabel =
-    engineVal === "cohere"
-      ? "Cohere 2.0"
-      : engineVal === "funasr"
-        ? "FunASR"
-        : `Whisper ${asrModel?.value || "large-v3"}`;
+  renderEnvironment();
+  const whisperLabel = asrModelCheckFailed ? "检测失败" : !whisperModels ? "检测中"
+    : whisperModelReady() ? asrModel.value : `${asrModel.value || ""} 未下载`.trim();
+  const asrLabel = usesWhisper() ? `Whisper ${whisperLabel}`
+    : isCohereAsrSelectedAndSupported() ? `Cohere ${cohereModelName(getCohereAsrModelInfo())}` : "FunASR Paraformer-zh";
   const providerVal = llmProvider?.value || "gemini";
   const providerLabels = {
     local: "\u672c\u5730\u7ffb\u8bd1",
@@ -8072,29 +8489,19 @@ function updateStudioChromeSummaries() {
   }
 }
 
-function syncStudioRuntimeFooter(ffmpegReady, cudaNeedsAttention, cudaResult) {
-  const hasError = !ffmpegReady;
-  const hasWarning = Boolean(cudaNeedsAttention);
-  if (envHealthButton) {
-    envHealthButton.classList.toggle("error", hasError);
-    envHealthButton.classList.toggle("warning", !hasError && hasWarning);
-  }
-  if (footerHealthDot) {
-    footerHealthDot.classList.toggle("error", hasError);
-    footerHealthDot.classList.toggle("warning", !hasError && hasWarning);
-  }
-  if (footerRuntimeSummary) {
-    footerRuntimeSummary.textContent = runtimeStatus?.textContent || "\u672c\u5730\u670d\u52a1\u5df2\u8fde\u63a5";
-  }
+function syncStudioRuntimeFooter(cudaResult) {
+  footerRuntimeSummary.textContent = runtimeStatus.textContent;
   if (footerGpuSummary) {
-    if (cudaResult?.supported === false) {
+    if (checkingCuda) {
+      footerGpuSummary.textContent = "硬件加速检测中";
+    } else if (cudaResult?.supported === false) {
       footerGpuSummary.textContent = isMacClient ? "Apple Silicon Metal / MPS" : "CPU \u6a21\u5f0f";
     } else if (cudaResult?.hasNvidiaGpu) {
       footerGpuSummary.textContent = cudaResult.cudaRuntimeReady
         ? `${cudaResult.gpuName || "NVIDIA GPU"} · CUDA`
-        : `${cudaResult.gpuName || "NVIDIA GPU"} · \u9700\u8865\u88c5 CUDA`;
+        : `${cudaResult.gpuName || "NVIDIA GPU"} · CUDA 未就绪`;
     } else {
-      footerGpuSummary.textContent = headerGpuStatus?.textContent || "\u786c\u4ef6\u5c31\u7eea";
+      footerGpuSummary.textContent = cudaResult ? "CPU 模式" : "显卡检测失败";
     }
   }
 }
