@@ -38,9 +38,9 @@ function storedCredential(item, slot) {
   };
 }
 
-// A settings read or autosave never initializes safeStorage. Preserve any
-// existing sealed (or pre-migration) value separately from the session value.
-// Only a user-initiated operation on ONE profile can change it.
+// Keep temporary input in memory separately from the encrypted credentials.
+// Reading preferences never opens the vault. Only a backend operation using
+// one specific provider (or a confirmed save/migration) needs vault access.
 function createSettingsStore({ file, sanitize, write, storage = desktopStorage }) {
   let memory = new Map();
   let tail = Promise.resolve();
@@ -97,36 +97,36 @@ function createSettingsStore({ file, sanitize, write, storage = desktopStorage }
     return { settings, warning };
   }
 
-  async function credential({ action, id, baseUrl = "", value = "" }) {
+  async function credential({ action, id, baseUrl = "", value = "" }, forTask = false) {
     const { raw, settings, credentials } = load();
     const slot = settings && slots(settings).find(s => s.id === id);
     if (!slot || baseUrl !== (slot.profile.baseUrl || "")) throw new Error("Stale credential request");
     const item = itemFor(raw, id, settings.provider);
     const saved = credentials[id];
     const context = contextFor(slot);
-    if (action === "forget") {
+    if (!forTask && action === "forget") {
       delete item.encryptedSecret;
       delete item.credentialBaseUrl;
       item[slot.field] = "";
       item[slot.flag] = true;
       write(file, JSON.stringify(raw, null, 2));
       memory.delete(context);
-      return { id, value: "", credential: null };
+      return { id, credential: null };
     }
-    if (slot.profile.noApiKey || !["unlock", "migrate", "remember"].includes(action)) {
+    if (slot.profile.noApiKey || (!forTask && !["migrate", "remember"].includes(action))) {
       throw new Error("Invalid credential request");
     }
-    if (action === "remember") {
+    if (!forTask && action === "remember") {
       if (typeof value !== "string" || !value.trim()) throw new Error("Empty credential");
       value = value.trim();
     } else {
-      const expected = action === "unlock" ? "locked" : "legacy";
+      const expected = forTask ? "locked" : "legacy";
       if (saved?.kind !== expected || saved.baseUrl !== baseUrl) throw new Error("Invalid credential context");
-      if (action === "migrate") value = item[slot.field];
+      if (!forTask) value = item[slot.field];
     }
     const vault = await storage();
     if (!vault) throw new Error("Secure storage unavailable");
-    let rewrite = action !== "unlock";
+    let rewrite = !forTask;
     if (!rewrite) {
       const result = await vault.decryptStringAsync(Buffer.from(item.encryptedSecret, "base64"));
       const decoded = JSON.parse(result.result);
@@ -146,8 +146,10 @@ function createSettingsStore({ file, sanitize, write, storage = desktopStorage }
       item[slot.flag] = false;
       write(file, JSON.stringify(raw, null, 2));
     }
-    memory.set(context, value);
-    return { id, value, credential: { kind: "locked", baseUrl } };
+    // Do not put a decrypted secret into settings responses or the renderer.
+    if (forTask) return value;
+    memory.delete(context);
+    return { id, credential: { kind: "locked", baseUrl } };
   }
 
   return {
@@ -156,7 +158,8 @@ function createSettingsStore({ file, sanitize, write, storage = desktopStorage }
       return { settings, credentials };
     }),
     update: build => queue(() => update(build)),
-    credential: request => queue(() => credential(request))
+    credential: request => queue(() => credential(request)),
+    resolveSaved: (id, baseUrl = "") => queue(() => credential({ id, baseUrl }, true))
   };
 }
 

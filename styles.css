@@ -2513,6 +2513,14 @@ a.result-item:hover {
   font-size: 12px;
 }
 
+.credential-row .credential-saved:disabled {
+  opacity: 1;
+  color: var(--st-success);
+  background: var(--st-success-soft);
+  border-color: transparent;
+  cursor: default;
+}
+
 .settings-grid .settings-note,
 .settings-grid .setting-inline-hint,
 .settings-grid #asrHfTokenOption {

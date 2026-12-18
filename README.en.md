@@ -15,9 +15,13 @@
 
 **Development version 0.1.0**　Source is available under [GPL-3.0-only](LICENSE). See the [third-party notices](NOTICE.md) and [privacy guide](PRIVACY.md).
 
-**[Download the Windows x64 installer and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.1)** · 0.1.0 Beta 1
+**[Download the Windows x64 installer](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.2/AI-Subtitle-Studio-0.1.0-Saved-Credentials-x64.exe)** · 0.1.0 Beta 2 · [Release notes and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.2)
 
-The installer is unsigned. Before upgrading, quit the app and back up the `data` folder in the installation directory to preserve models, partial downloads and task history.
+This installer is unsigned. Upgrading from Beta 1 preserves models, runtimes, settings and unfinished downloads. The app automatically uses saved credentials on demand under the same Windows account.
+
+Quit the app, including the tray instance. Run the new installer with the same destination and user scope. **Do not uninstall the previous version first.** A standalone uninstall removes the installation folder, including `data`.
+
+If power is lost during the upgrade, run the new installer again at the same location. The installer can restore the sibling `ai-subtitle-studio.upgrade-data-*` folder. If both folders exist, setup stops so you can check both copies.
 
 ## Workflow
 

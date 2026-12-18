@@ -23,6 +23,9 @@ jobs:
         run: node --test tests/distribution.test.js tests/bundle-privacy.test.js tests/app_startup.test.js tests/app_icons.test.js
       - name: Build NSIS installer
         run: npm run dist:win-installer
+      - name: Check in-place upgrades, interrupted installs and rollback
+        shell: pwsh
+        run: ./tests/windows-upgrade.ps1
       - name: Install, verify notices and start the installed application
         shell: pwsh
         run: |

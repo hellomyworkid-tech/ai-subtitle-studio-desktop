@@ -1642,25 +1642,72 @@ test("migrating a disk HF token does not delete a different browser credential",
   sandbox.fetch = async () => ({ ok: true, json: async () => ({ ok: true, id: "pyannote",
     value: "migrated", credential: { kind: "locked", baseUrl: "" } }) });
   await page.listeners("#asrCredentialAction").click[0]();
-  assert.equal(page.element("#asrHfToken").value, "migrated");
+  assert.equal(page.element("#asrHfToken").value, "");
+  assert.equal(page.element("#asrCredentialAction").textContent, "已记住");
   assert.match(sandbox.localStorage.getItem("aiSubtitleAsrSettings"), /other-copy/);
-  assert.match(page.element("#credentialWarning").textContent, /不同的旧密钥/);
+  assert.match(page.element("#credentialWarning").textContent, /另有一份旧密钥/);
 });
 
-test("an unlock response arriving after a provider switch never populates the next provider", async () => {
+test("remembered cloud and HF credentials work on launch without unlocking or filling password fields", async () => {
+  const baseUrl = "https://one.invalid/v1";
+  const { page, sandbox } = startPage({ responses: {
+    "/api/model-settings": { ok: true, settings: { provider: "openai", model: "demo", baseUrl },
+      credentials: { openai: { kind: "locked", baseUrl } } },
+    "/api/app-settings": { ok: true, settings: { updatedAt: 1, asr: { diarizationEngine: "pyannote", diarize: true } },
+      credentials: { pyannote: { kind: "locked", baseUrl: "" } } }
+  } });
+  await settle();
+  const el = id => page.element("#" + id);
+  for (const section of ["model", "asr"]) {
+    assert.equal(el(section + "CredentialAction").textContent, "已记住");
+    assert.match(el(section + "CredentialNote").textContent, /自动/);
+  }
+  assert.equal(el("llmApiKey").value, "");
+  assert.equal(el("asrHfToken").value, "");
+  assert.equal(sandbox.getModelConfigProblem(), "");
+  assert.equal(sandbox.getModelSettings().useSavedApiKey, true);
+  assert.equal(sandbox.recognitionSettings().diarizationEngine, "pyannote");
+  assert.equal(sandbox.recognitionSettings().diarize, true);
+  assert.equal(sandbox.recognitionSettings().useSavedHfToken, true);
+  assert.equal(sandbox.modelSettingsSnapshot().useSavedApiKey, undefined);
+  el("asrHfToken").value = "temp";
+  assert.equal(sandbox.recognitionSettings().useSavedHfToken, undefined);
+  el("asrHfToken").value = "";
+  el("asrDiarizationEngine").value = "funasr";
+  assert.equal(sandbox.recognitionSettings().useSavedHfToken, undefined);
+  switchProvider(page, "claude");
+  assert.equal(sandbox.getModelSettings().useSavedApiKey, undefined);
+  switchProvider(page, "openai");
+  assert.equal(sandbox.getModelSettings().useSavedApiKey, true);
+  el("llmApiKey").value = "temporary";
+  page.listeners("#llmApiKey").input[0]();
+  assert.equal(sandbox.getModelSettings().useSavedApiKey, undefined);
+  el("llmApiKey").value = "";
+  el("llmBaseUrl").value = "https://other.invalid";
+  page.listeners("#llmBaseUrl").input[0]();
+  assert.equal(sandbox.getModelSettings().useSavedApiKey, undefined);
+  assert.match(sandbox.getModelConfigProblem(), /地址已变更/);
+  el("llmBaseUrl").value = baseUrl;
+  page.listeners("#llmBaseUrl").input[0]();
+  assert.equal(sandbox.getModelSettings().useSavedApiKey, true);
+});
+
+test("a remember response arriving after a provider switch never populates the next provider", async () => {
   const baseUrl = "https://example.invalid";
   const { page, sandbox } = startPage({ responses: {
     "/api/model-settings": { ok: true, settings: { provider: "openai", baseUrl, model: "cloud" },
       credentials: { openai: { kind: "locked", baseUrl } } }
   } });
   await settle();
-  assert.equal(page.element("#modelCredentialAction").textContent, "解锁密钥");
+  assert.equal(page.element("#modelCredentialAction").textContent, "已记住");
+  page.element("#llmApiKey").value = "for-first-only";
+  page.listeners("#llmApiKey").input[0]();
   sandbox.showAppConfirm = async () => true;
   let finish;
   sandbox.fetch = async (_url, options) => {
     const { credential } = JSON.parse(options.body);
     if (!credential) return { ok: true, json: async () => ({ ok: true }) };
-    assert.equal(credential.action, "unlock");
+    assert.equal(credential.action, "remember");
     return new Promise(resolve => { finish = resolve; });
   };
   const pending = page.listeners("#modelCredentialAction").click[0]();
@@ -1671,6 +1718,9 @@ test("an unlock response arriving after a provider switch never populates the ne
   await pending;
   assert.equal(page.element("#llmApiKey").value, "");
   assert.doesNotMatch(sandbox.localStorage.getItem("aiSubtitleModelSettings"), /for-first-only/);
+  switchProvider(page, "openai");
+  assert.equal(page.element("#llmApiKey").value, "");
+  assert.equal(sandbox.getModelSettings().useSavedApiKey, true);
 });
 
 test("failed initial model read prevents automatic saves from clearing existing provider secrets", async () => {

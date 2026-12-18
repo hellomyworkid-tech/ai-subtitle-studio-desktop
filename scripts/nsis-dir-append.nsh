@@ -29,6 +29,13 @@
 
 !undef allowToChangeInstallationDirectory
 
+!ifndef BUILD_UNINSTALLER
+  !define STUDIO_UPGRADE_FILE "${__FILEDIR__}\nsis-upgrade.nsh"
+  !macro customHeader
+    !include /CHARSET=UTF8 "${STUDIO_UPGRADE_FILE}"
+  !macroend
+!endif
+
 !macro customPageAfterChangeDir
   !insertmacro skipPageIfUpdated
   !insertmacro MUI_PAGE_DIRECTORY

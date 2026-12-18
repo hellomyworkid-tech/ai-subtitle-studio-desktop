@@ -16,9 +16,9 @@
 
 **开发版 0.1.0**　[源码许可](LICENSE) · [构建说明](#构建桌面应用) · [数据与隐私](PRIVACY.md) · [第三方声明](NOTICE.md)
 
-**[下载 Windows x64 测试版及 SHA-256 校验文件](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.1)** · 0.1.0 Beta 1
+**[下载 Windows x64 安装包](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.2/AI-Subtitle-Studio-0.1.0-Saved-Credentials-x64.exe)** · 0.1.0 Beta 2 · [更新说明与 SHA-256 校验文件](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.2)
 
-安装包未签名。覆盖安装前，请先退出程序，备份安装目录下的 `data` 文件夹，以保留模型、下载进度和任务数据。
+安装包未签名。从 Beta 1 升级时，请先退出程序（包括系统托盘），沿用原目录和安装范围[直接覆盖安装](#windows-覆盖升级)。**请勿先卸载旧版**。Beta 2 会自动保留模型、环境和设置，已记住的密钥可继续使用。
 
 ## 字幕工作流
 
@@ -103,6 +103,16 @@ Get-FileHash .\release\*.exe -Algorithm SHA256
 
 安装目录下的 `resources/app` 包含项目许可证、来源声明及 `licenses` 子目录。Electron、Chromium 及 npm 运行时声明位于 `resources/licenses`。Python 自带的声明位于 `resources/app/.uv-python/python/LICENSE.txt`。
 
+### Windows 覆盖升级
+
+先退出程序，包括系统托盘中的实例。直接运行新版安装包，沿用原安装目录和安装范围（当前用户或所有用户）。**请勿先卸载旧版**，单独卸载会删除安装目录下的 `data`。
+
+从本分支构建的标准版和精简版安装包会在旧版卸载前把 `data` 临时移到同级目录，卸载结束后立即放回原位。模型、引擎、Python 环境、设置、历史任务和未完成的下载都会保留。用户配置目录以及安装目录外的 CUDA 缓存不参与移动。
+
+如果升级中途断电，请在原目录重新运行新版安装包。安装器会检查同级的 `ai-subtitle-studio.upgrade-data-*` 目录。若原目录和临时目录各有一份数据，安装会停止并保留两份文件。请核对内容，勿直接删除其中一份。
+
+在 Windows 上完成 `npm run prepare:runtime` 后，可用 `pwsh -File tests/windows-upgrade.ps1` 测试覆盖升级和失败恢复。测试使用独立的安装目录与注册表标识。
+
 ### macOS 构建
 
 macOS 当前使用临时签名，未配置 Developer ID 签名和公证。构建 DMG 需要本机能够创建和挂载磁盘镜像。设置 `KEEP_MAC_UNPACKED=1` 可保留应用目录，供复查签名和实际文件使用。
@@ -133,8 +143,9 @@ codesign --verify --deep --strict "release/mac-arm64/AI字幕工坊.app"
 
 ### 密钥与网络请求
 
-- 翻译密钥和 Hugging Face 令牌默认仅本次会话使用。启动、自动保存和切换模型不会为此访问系统安全存储。桌面版点击“记住密钥”并确认后，才会调用 Electron safeStorage。普通 Node 服务没有系统安全存储能力。
-- 检测到旧版明文设置时可在对应密钥旁点击“迁移旧密钥”。取消或拒绝授权会保留原凭据。下次启动后，如需使用已保存的凭据，请点击“解锁密钥”。跨设备复制目录不保证能恢复凭据。
+- 新输入的云端 API Key 和 Hugging Face 令牌默认仅本次使用。桌面版点击“记住密钥”并确认后，密钥会在本机加密保存。重启后显示“已记住”，无需再次点击。普通 Node 服务不支持系统加密存储。
+- 云端请求只使用与供应商和服务地址匹配的密钥。pyannote 只在需要下载模型时读取令牌。启动、自动保存和切换模型时均不会解密，已保存的密钥也不会回填到输入框。
+- 旧版已加密的密钥可继续使用，旧版明文密钥可点击“迁移旧密钥”处理。取消迁移或拒绝授权会保留原凭据。换电脑或系统账户后可能需要重新填写。
 - pyannote 首次下载需要先接受 [说话人分离](https://huggingface.co/pyannote/speaker-diarization-3.1) 和 [分割模型](https://huggingface.co/pyannote/segmentation-3.0) 的访问条款。只使用独立的只读令牌，令牌仅发往 Hugging Face 官方站点。模型就绪后推理使用离线缓存。
 - 云端校正和翻译会将相关字幕文本发送给所选供应商。使用本地模型时，首次下载模型和安装依赖仍可能需要联网。
 - 日志会过滤常见凭据及部分路径。分享问题前仍请检查截图与日志，勿转发使用过的数据目录、Cookies、完整日志或原始字幕。

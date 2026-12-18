@@ -2220,7 +2220,7 @@ async function handleTranslateLocked(req, res, payload) {
   if (!/^[a-zA-Z-]{2,10}$/.test(targetLanguage)) {
     return sendJson(res, 400, { error: "Invalid targetLanguage." });
   }
-  const llmConfig = normalizeLlmConfig(payload.llmConfig, targetLanguage);
+  const llmConfig = await resolveTaskLlmConfig(payload.llmConfig, targetLanguage);
   const subtitleStyle = normalizeSubtitleStyle(payload.subtitleStyle);
   let transcriptPath = null;
   let job = null;
@@ -2400,7 +2400,7 @@ const AUTO_GLOSSARY_CORRECTION_GRACE_MS = 20000;
 
 async function handleCorrectTranscript(req, res) {
   const payload = await readJsonBody(req);
-  const llmConfig = normalizeLlmConfig(payload.llmConfig, payload.llmConfig?.targetLanguage || "zh-CN");
+  const llmConfig = await resolveTaskLlmConfig(payload.llmConfig);
   const requestedMode = normalizeCorrectionMode(payload.mode || llmConfig.correctionMode);
   // Local translation preserves the recognized transcript and cue boundaries.
   const mode = isLocalTranslationModel(llmConfig) ? "off" : requestedMode;
@@ -2944,7 +2944,7 @@ function roundSeconds(value) {
 
 async function handleTestLlm(req, res) {
   const payload = await readJsonBody(req);
-  const config = normalizeLlmConfig(payload.llmConfig, payload.llmConfig?.targetLanguage || "zh-CN");
+  const config = await resolveTaskLlmConfig(payload.llmConfig);
   if (config.provider === "placeholder") {
     return sendJson(res, 200, {
       ok: true,
@@ -3002,7 +3002,7 @@ function deleteFileIfExists(filePath) {
 
 async function handleListLlmModels(req, res) {
   const payload = await readJsonBody(req);
-  const config = normalizeLlmConfig(payload.llmConfig, payload.llmConfig?.targetLanguage || "zh-CN");
+  const config = await resolveTaskLlmConfig(payload.llmConfig);
   if (isLocalLlmProvider(config.provider)) {
     return sendJson(res, 200, { ok: true, provider: config.provider, models: localLlm.LOCAL_LLM_MODELS.map((model) => model.id) });
   }
@@ -5736,12 +5736,24 @@ async function ensurePyannoteModels(pythonPath, cacheDir, hfToken, taskId) {
   return hasPyannoteModelCache(cacheDir);
 }
 
+async function resolveHfDownloadToken(config, cached, store = appStore) {
+  if (cached) return "";
+  const temporary = String(config.hfToken || "").trim();
+  if (temporary || config.useSavedHfToken !== true) return temporary;
+  try {
+    return await store.resolveSaved("pyannote");
+  } catch {
+    throw new Error("无法读取已保存的 HF Token，请检查系统授权或在语音识别设置中更新密钥。");
+  }
+}
+
 async function runPyannoteSpeakerDiarization(job, asrConfig, taskId) {
   const outPath = path.join(transcriptDir, `${job.id}.diarization.json`);
   try {
-    const hfToken = String(asrConfig.hfToken || "").trim();
     const cacheDir = getPyannoteModelCacheDir();
-    if (!hfToken && !hasPyannoteModelCache(cacheDir)) {
+    const cached = hasPyannoteModelCache(cacheDir);
+    const hfToken = await resolveHfDownloadToken(asrConfig, cached);
+    if (!hfToken && !cached) {
       appendTaskLog(taskId, "pyannote 说话人分离需要 Hugging Face 只读 token(在识别设置中填写);当前未提供,改用 cam++。");
       return null;
     }
@@ -5990,6 +6002,7 @@ function normalizeAsrConfig(config = {}) {
     // subprocess env — it is stripped wherever the config is persisted.
     diarizationEngine: normalizeDiarizationEngine(config.diarizationEngine),
     hfToken: typeof config.hfToken === "string" ? config.hfToken.trim() : "",
+    ...(config.useSavedHfToken === true ? { useSavedHfToken: true } : {}),
     // pyannote acceleration: "auto" (CUDA when an NVIDIA driver is present,
     // resolved by resolveDiarizationDevice) or forced "cpu"/"cuda". Only the
     // pyannote path reads this — cam++ keeps its own FUNASR_DEVICE logic.
@@ -6000,10 +6013,10 @@ function normalizeAsrConfig(config = {}) {
 // The HF token is a secret: it must never land in jobs.json, sidecars or
 // logs. Strip it wherever an asrConfig is persisted with a job.
 function stripAsrConfigSecrets(asrConfig) {
-  if (!asrConfig || typeof asrConfig !== "object" || !asrConfig.hfToken) {
+  if (!asrConfig || typeof asrConfig !== "object" || (!asrConfig.hfToken && !asrConfig.useSavedHfToken)) {
     return asrConfig;
   }
-  const { hfToken, ...rest } = asrConfig;
+  const { hfToken, useSavedHfToken, ...rest } = asrConfig;
   return rest;
 }
 
@@ -16791,6 +16804,21 @@ function formatSrtTime(value) {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")},${String(milliseconds).padStart(3, "0")}`;
 }
 
+// Only resolve a saved key for a concrete request to its original endpoint.
+// A temporary key wins. A vault failure must not fall back to an env key.
+async function resolveTaskLlmConfig(input = {}, targetLanguage, store = modelStore) {
+  const config = normalizeLlmConfig(input, targetLanguage);
+  if (input.useSavedApiKey !== true || input.apiKey || !requiresLlmApiKey(config)) return config;
+  try {
+    if (!input.provider || typeof input.baseUrl !== "string" || !input.baseUrl ||
+        config.baseUrl !== input.baseUrl.replace(/\/$/, "")) throw new Error("Missing credential context");
+    config.apiKey = await store.resolveSaved(input.provider, input.baseUrl);
+    return config;
+  } catch {
+    throw Object.assign(new Error("无法读取已保存的 API Key，请检查供应商、服务地址和系统授权，或在翻译设置中更新密钥。"), { statusCode: 503 });
+  }
+}
+
 function normalizeLlmConfig(config = {}, targetLanguage = "zh-CN") {
   const provider = config.provider || process.env.LLM_PROVIDER || translationEngine || "placeholder";
   const defaults = getProviderDefaults(provider);
@@ -21383,6 +21411,8 @@ module.exports = {
   parseSrtTime,
   formatSrtTime,
   normalizeLlmConfig,
+  resolveTaskLlmConfig,
+  resolveHfDownloadToken,
   listAsrModels,
   isLocalTranslationModel,
   canUseLlmSemanticSegmentation,

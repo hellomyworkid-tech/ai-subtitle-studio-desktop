@@ -499,7 +499,6 @@ let hfTokenEdited = false;
 const pendingBrowserMigration = new Set();
 const browserCredentials = new Map();
 const savedCredentials = new Map();
-const unlockedCredentials = new Set();
 let credentialBusy = "";
 let modelLoadFailed = false;
 const credentialWarnings = new Map();
@@ -594,7 +593,7 @@ setWorkflowView("import");
 loadAsrSettings();
 loadModelSettings();
 const startupModelSettings = loadPersistedModelSettings();
-loadSubtitleStyleSettings();
+const migratedLocalStyle = loadSubtitleStyleSettings();
 loadExportOutputDir();
 loadExportSettings();
 updateStudioChromeSummaries();
@@ -2541,7 +2540,6 @@ for (const element of [
 if (asrHfToken) {
   const onTokenEdit = () => {
     hfTokenEdited = true;
-    unlockedCredentials.delete("pyannote");
     renderCredentialActions("asr");
     saveAsrSettings();
   };
@@ -2669,12 +2667,9 @@ deleteLocalLlmButton?.addEventListener("click", deleteLocalLlm);
     if (control === llmBaseUrl || control === llmApiKey || control === llmNoApiKey) {
       clearLlmModelOptions();
     }
-    if (control === llmBaseUrl && (unlockedCredentials.has(displayedModelProvider) ||
-      browserCredentials.get(displayedModelProvider)?.value === llmApiKey.value)) {
+    if (control === llmBaseUrl && browserCredentials.get(displayedModelProvider)?.value === llmApiKey.value) {
       llmApiKey.value = "";
-      unlockedCredentials.delete(displayedModelProvider);
     }
-    if (control === llmApiKey || control === llmNoApiKey) unlockedCredentials.delete(displayedModelProvider);
     if (control === llmNoApiKey) {
       updateModelAuthFields();
     }
@@ -3458,7 +3453,7 @@ async function correctTranscriptIfEnabled(controller = activeTaskController, res
     return;
   }
 
-  if (requiresModelApiKey(modelSettings) && !modelSettings.apiKey) {
+  if (requiresModelApiKey(modelSettings) && !modelSettings.apiKey && !modelSettings.useSavedApiKey) {
     throw new Error("\u5df2\u542f\u7528 AI \u6821\u6b63\uff0c\u8bf7\u5148\u914d\u7f6e API Key\uff0c\u6216\u5c06\u201c\u8bc6\u522b\u6587\u672c\u6821\u6b63\u201d\u6539\u4e3a\u5173\u95ed");
   }
 
@@ -4617,6 +4612,11 @@ function getExportSettings() {
 
 // Never touch the OS vault on startup or normal preference writes. Each
 // action is scoped to one provider and the endpoint displayed on confirmation.
+function hasSavedCredential(id, baseUrl = "") {
+  const saved = savedCredentials.get(id);
+  return saved?.kind === "locked" && saved.baseUrl === baseUrl;
+}
+
 function credentialTarget(section) {
   const asr = section === "asr";
   const id = asr ? "pyannote" : displayedModelProvider;
@@ -4628,33 +4628,34 @@ function credentialTarget(section) {
   const current = saved || legacy;
   const mismatch = current && current.baseUrl !== baseUrl;
   const editing = value && (saved || !legacy || legacy.value !== value);
-  const action = !current || editing ? "remember" : current.kind === "locked" ? "unlock" : "migrate";
+  const action = !current || editing ? "remember" : current.kind === "locked" ? "saved" : "migrate";
   return { section, id, baseUrl, input, value, saved, legacy, mismatch, action };
 }
 
 function renderCredentialActions(section) {
   const row = document.querySelector("#" + section + "CredentialRow");
   if (!row) return;
-  const { id, value, saved, legacy, action, mismatch } = credentialTarget(section);
+  const { id, input, value, saved, legacy, action, mismatch } = credentialTarget(section);
   const hidden = section === "model" && (!id || id === "local" || llmApiKey.disabled);
   row.classList.toggle("hidden", hidden);
   if (hidden) return;
   const button = document.querySelector("#" + section + "CredentialAction");
   const forget = document.querySelector("#" + section + "CredentialForget");
   const note = document.querySelector("#" + section + "CredentialNote");
-  const ready = value && unlockedCredentials.has(id);
+  const ready = action === "saved" && !mismatch;
   const blocked = mismatch && action !== "remember";
-  button.textContent = ready ? "已记住" : action === "unlock" ? "解锁密钥" : action === "migrate"
+  input.placeholder = ready ? "已保存，输入新密钥可替换" : section === "asr" ? "hf_...（只读 token）" : "sk-...";
+  button.textContent = ready ? "已记住" : action === "migrate"
     ? "迁移旧密钥" : saved || legacy ? "更新密钥" : "记住密钥";
+  button.classList.toggle("credential-saved", ready);
   button.disabled = Boolean(credentialBusy || ready || blocked || (action === "remember" && !value));
   forget.classList.toggle("hidden", !saved && !legacy);
   forget.disabled = Boolean(credentialBusy);
   note.textContent = credentialBusy === id ? "正在处理，请查看系统授权窗口…" :
     blocked ? "服务地址已变更，请恢复原地址后再使用旧密钥。" :
-    ready ? "已加密保存，本次会话可用。" :
-    action === "unlock" ? "已加密保存，解锁后本次会话可用。" :
+    ready ? (section === "asr" ? "已加密保存，下载模型时自动使用。" : "已加密保存，使用此服务时自动读取。") :
     action === "migrate" ? "检测到旧版明文密钥，可手动迁移到系统安全存储。" :
-    saved || legacy ? "新输入仅本次使用，点击更新才会替换旧密钥。" : "默认仅本次使用，退出后清除。";
+    saved || legacy ? "新输入仅本次使用，点击更新才会替换旧密钥。" : "点击「记住密钥」后自动使用，否则仅本次有效。";
 }
 
 function clearBrowserCredential(section, id) {
@@ -4682,13 +4683,12 @@ async function handleCredentialAction(section, forget = false) {
   const { id, baseUrl, value, saved, legacy, input } = target;
   const action = forget ? "forget" : target.action;
   if (credentialBusy || !input || input.disabled || id === "local" || (section === "model" && modelLoadFailed)) return;
-  if (!forget && (action === "remember" ? !value : target.mismatch)) return;
+  if (!forget && (action === "saved" || (action === "remember" ? !value : target.mismatch))) return;
   const label = section === "asr" ? "Hugging Face 令牌" : id + " API 密钥";
-  const titles = { remember: saved || legacy ? "更新已保存的密钥" : "记住密钥", unlock: "解锁密钥", migrate: "迁移旧密钥", forget: "忘记密钥" };
+  const titles = { remember: saved || legacy ? "更新已保存的密钥" : "记住密钥", migrate: "迁移旧密钥", forget: "忘记密钥" };
   const messages = {
-    remember: "将" + label + "加密保存在本机。" + (saved || legacy ? "验证成功后会替换旧密钥。" : ""),
-    unlock: "读取已加密的" + label + "，仅在本次会话中使用。",
-    migrate: "旧版在本机以明文保存了" + label + "。加密并验证成功后，才会移除选中的旧凭据。",
+    remember: "将" + label + "加密保存在本机，以后使用此服务时自动读取。" + (saved || legacy ? "验证成功后会替换旧密钥。" : ""),
+    migrate: "旧版在本机以明文保存了" + label + "。加密并验证成功后会移除旧凭据，以后使用此服务时自动读取。",
     forget: "删除本机保存的" + label + "，并清空输入框。下次需要重新输入。"
   };
   const confirmed = await showAppConfirm({
@@ -4723,20 +4723,18 @@ async function handleCredentialAction(section, forget = false) {
     });
     const result = await response.json();
     if (!response.ok || !result.ok || result.id !== id || (forget ? result.credential !== null :
-      !result.value || result.credential?.kind !== "locked" || result.credential.baseUrl !== baseUrl)) {
+      result.credential?.kind !== "locked" || result.credential.baseUrl !== baseUrl)) {
       throw new Error("Credential operation failed");
     }
     if (forget) savedCredentials.delete(id);
     else savedCredentials.set(id, result.credential);
     // A disk copy and a browser-only copy can differ. Never discard the
     // second credential just because the first one decrypted successfully.
-    if (legacy && (forget || action === "remember" || legacy.value === result.value)) {
+    if (legacy && (forget || action === "remember" || browserOnly)) {
       clearBrowserCredential(section, id);
     }
-    unlockedCredentials.delete(id);
     if (unchanged()) {
-      input.value = forget ? "" : result.value;
-      if (!forget) unlockedCredentials.add(id);
+      input.value = "";
       if (section === "asr") {
         hfTokenEdited = true;
         storeBrowserAsrSettings();
@@ -4746,9 +4744,12 @@ async function handleCredentialAction(section, forget = false) {
         lastLlmConfigError = "";
         updateLlmConfigAlert();
       }
+    } else if (section === "model") {
+      const previous = inactiveModelProfiles.get(id);
+      if (previous?.baseUrl === baseUrl && previous.apiKey === value) previous.apiKey = "";
     }
     setCredentialWarning(section + "Action", browserCredentials.has(id)
-      ? "原浏览器中另有一份不同的旧密钥，仍保留在本机。请核对后再决定是否更新或忘记。" : "");
+      ? "浏览器中另有一份旧密钥，仍保留在本机。请核对后再决定是否更新或忘记。" : "");
   } catch {
     setCredentialWarning(section + "Action", "未完成密钥操作，请检查系统授权或本机存储后重试。不会自动重试。");
   } finally {
@@ -4785,7 +4786,10 @@ async function loadPersistedAppSettings() {
       if (asrHfToken) asrHfToken.value = result.settings.asr.hfToken || "";
     }
     renderCredentialActions("asr");
-    if (!result.settings) return;
+    if (!result.settings) {
+      if (migratedLocalStyle) scheduleAppSettingsSave();
+      return;
+    }
     const localUpdatedAt = Number(localStorage.getItem("aiSubtitleAppSettingsUpdatedAt") || 0);
     const remoteUpdatedAt = Number(result.settings.updatedAt || 0);
     const hasLocalSettings = Boolean(
@@ -5691,6 +5695,9 @@ function usesWhisper() {
 // not gate a FunASR/Cohere run. Only use a local model for fallback.
 function recognitionSettings() {
   const settings = { ...getAsrSettings(), targetLanguage: targetLanguage.value || "zh-CN" };
+  if (settings.diarize && settings.diarizationEngine === "pyannote" && !settings.hfToken && hasSavedCredential("pyannote")) {
+    settings.useSavedHfToken = true;
+  }
   if (!usesWhisper()) {
     settings.denoiseMode = "off";
     if (!whisperModelReady()) settings.model = whisperModels?.find(item => item.downloaded)?.id || "";
@@ -7127,7 +7134,8 @@ function applyModelSettings(saved) {
 // Inactive connections are part of the settings store only. Translation,
 // correction and connection tests must receive just the active provider.
 function modelSettingsSnapshot() {
-  return { ...getModelSettings(), providerProfiles: Object.fromEntries(inactiveModelProfiles) };
+  const { useSavedApiKey, ...settings } = getModelSettings();
+  return { ...settings, providerProfiles: Object.fromEntries(inactiveModelProfiles) };
 }
 
 function saveModelSettings() {
@@ -7204,8 +7212,12 @@ function readProviderFields(provider) {
 }
 
 function getModelSettings() {
+  const profile = readProviderFields(llmProvider.value);
+  if (!profile.noApiKey && !profile.apiKey && hasSavedCredential(profile.provider, profile.baseUrl)) {
+    profile.useSavedApiKey = true;
+  }
   return {
-    ...readProviderFields(llmProvider.value),
+    ...profile,
     targetLanguage: normalizeTargetLanguage(targetLanguage.value),
     correctionMode: normalizeCorrectionMode(asrCorrectionMode.value),
     glossary: translationGlossary.value.trim(),
@@ -7681,8 +7693,10 @@ function getModelConfigProblem(settings = getModelSettings(), options = {}) {
   if (!options.allowMissingModel && !settings.model) {
     return "\u8bf7\u586b\u5199 Model\u3002";
   }
-  if (requiresModelApiKey(settings) && !settings.apiKey) {
-    if (savedCredentials.has(settings.provider)) return "请在翻译设置中解锁或迁移当前供应商的密钥。";
+  if (requiresModelApiKey(settings) && !settings.apiKey && !settings.useSavedApiKey) {
+    const saved = savedCredentials.get(settings.provider);
+    if (saved && saved.baseUrl !== settings.baseUrl) return "服务地址已变更，请恢复原地址或输入新密钥。";
+    if (saved?.kind === "legacy") return "请在翻译设置中迁移当前供应商的旧密钥。";
     return "\u5f53\u524d\u4f9b\u5e94\u5546\u9700\u8981 API Key\uff0c\u8bf7\u5148\u586b\u5199\u5e76\u70b9\u51fb\u201c\u6d4b\u8bd5\u914d\u7f6e\u201d\u3002";
   }
   if (lastLlmConfigError) {
@@ -7717,14 +7731,16 @@ function loadSubtitleStyleSettings() {
     settings = {};
   }
   const normalized = normalizeSubtitleStyleDefaults(settings);
-  if (JSON.stringify(normalized) !== JSON.stringify(settings) || !localStorage.getItem("aiSubtitleStyleDefaultsUnifiedMigrated")) {
-    localStorage.setItem("aiSubtitleStyleSettings", JSON.stringify(normalized));
+  const migrated = JSON.stringify(normalized) !== JSON.stringify(settings) || !localStorage.getItem("aiSubtitleStyleDefaultsUnifiedMigrated");
+  if (migrated) {
+    // Initial defaults are not a user edit. Advancing the timestamp before
+    // loading disk preferences would discard saved ASR and export settings.
+    if (storedStyleRaw) localStorage.setItem("aiSubtitleStyleSettings", JSON.stringify(normalized));
     localStorage.setItem("aiSubtitleStyleDefaultsUnifiedMigrated", "1");
     localStorage.setItem("aiSubtitleStyleDefaultMain42Secondary30Migrated", "1");
-    touchAppSettingsLocalTimestamp();
-    scheduleAppSettingsSave();
   }
   applySubtitleStyleSettings(normalized);
+  return migrated;
 }
 
 function applySubtitleStyleSettings(settings = {}) {

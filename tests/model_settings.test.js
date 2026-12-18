@@ -19,6 +19,10 @@ process.env.SUBTITLE_NO_LISTEN = "1";
 process.env.APP_DATA_DIR = APP_DATA_DIR;
 
 const {
+  resolveTaskLlmConfig,
+  resolveHfDownloadToken,
+  stripAsrConfigSecrets,
+  normalizeAsrConfig,
   handleGetAppSettings,
   handleSaveAppSettings,
   sanitizeModelSettings,
@@ -243,6 +247,49 @@ function isolatedStore(file, vault, sanitize = sanitizeModelSettings) {
   return createSettingsStore({ file, sanitize, storage: async () => vault, write: fs.writeFileSync });
 }
 
+test("cloud keys stay out of settings after restart, endpoint changes, overrides and failed reads", async () => {
+  const file = path.join(APP_DATA_DIR, "remembered-cloud.json");
+  const vault = fakeVault();
+  const writer = isolatedStore(file, vault);
+  const profile = { provider: "openai", baseUrl: "https://one.invalid/v1/", model: "demo" };
+  await writer.update(() => ({ ...profile, apiKey: "temporary" }));
+  const saved = await writer.credential({ id: profile.provider, baseUrl: profile.baseUrl,
+    action: "remember", value: "test-persistent" });
+  assert.equal(saved.value, undefined);
+  assert.equal((await writer.read()).settings.apiKey, "");
+  const reader = isolatedStore(file, vault);
+  const config = { ...profile, useSavedApiKey: true };
+  const run = (input, store = reader) => resolveTaskLlmConfig(input, "zh-CN", store);
+  assert.equal((await run(config)).apiKey, "test-persistent");
+  assert.equal((await run({ ...config, apiKey: "override" })).apiKey, "override");
+  assert.equal((await run({ ...config, provider: "local" })).apiKey, "");
+  assert.equal((await run({ ...config, provider: "custom", noApiKey: true })).apiKey, "");
+  await assert.rejects(run({ ...config, provider: "claude" }), /无法读取/);
+  await assert.rejects(run({ ...config, baseUrl: "https://other.invalid" }), /无法读取/);
+  await assert.rejects(run(config, isolatedStore(file, null)), /系统授权/);
+  assert.equal((await run(config)).apiKey, "test-persistent");
+  assert.doesNotMatch(JSON.stringify(await reader.read()), /test-persistent|temporary|override/);
+  assert.doesNotMatch(fs.readFileSync(file, "utf8"), /test-persistent|temporary|override/);
+  await reader.credential({ action: "forget", id: profile.provider, baseUrl: profile.baseUrl });
+  await assert.rejects(run(config), /无法读取/);
+});
+
+test("HF token is resolved only for missing pyannote models and never stored with a job", async () => {
+  const config = normalizeAsrConfig({ diarize: true, diarizationEngine: "pyannote", useSavedHfToken: true });
+  const calls = [];
+  const store = { resolveSaved: async id => { calls.push(id); return "stub-hf"; } };
+  assert.equal(await resolveHfDownloadToken(config, true, store), "");
+  assert.equal(await resolveHfDownloadToken({ ...config, hfToken: "manual" }, false, store), "manual");
+  assert.equal(await resolveHfDownloadToken({}, false, store), "");
+  assert.deepEqual(calls, []);
+  assert.equal(await resolveHfDownloadToken(config, false, store), "stub-hf");
+  assert.deepEqual(calls, ["pyannote"]);
+  assert.doesNotMatch(JSON.stringify(stripAsrConfigSecrets(config)), /hfToken|useSavedHfToken|stub-hf/);
+  await assert.rejects(resolveHfDownloadToken(config, false, {
+    resolveSaved: async () => { throw new Error("private details"); }
+  }), e => /无法读取/.test(e.message) && !/private details/.test(e.message));
+});
+
 test("reading settings and changing providers never call the vault, even with mixed secrets", async () => {
   const file = path.join(APP_DATA_DIR, "quiet-start.json");
   const original = { provider: "openai", apiKey: "legacy-active", providerProfiles: {
@@ -269,7 +316,7 @@ test("reading settings and changing providers never call the vault, even with mi
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).encryptedSecret, "untouched");
 });
 
-test("migration and unlock affect only the confirmed provider, forgetting requires no vault", async () => {
+test("migration and task use affect only the selected provider, forgetting requires no vault", async () => {
   const file = path.join(APP_DATA_DIR, "legacy.json");
   const vault = fakeVault();
   const original = { provider: "openai", apiKey: "legacy-active", providerProfiles: {
@@ -280,15 +327,16 @@ test("migration and unlock affect only the confirmed provider, forgetting requir
   const target = { id: "openai", baseUrl: (await store.read()).settings.baseUrl };
   await assert.rejects(isolatedStore(file, null).credential({ ...target, action: "migrate" }));
   assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify(original));
-  assert.equal((await store.credential({ ...target, action: "migrate" })).value, "legacy-active");
+  assert.doesNotMatch(JSON.stringify(await store.credential({ ...target, action: "migrate" })), /legacy-active/);
   const raw = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal(raw.apiKey, "");
   assert.ok(raw.encryptedSecret);
   assert.equal(raw.providerProfiles.claude.apiKey, "legacy-other");
   const restarted = isolatedStore(file, vault);
   assert.equal((await restarted.read()).settings.apiKey, "");
-  assert.equal((await restarted.credential({ ...target, action: "unlock" })).value, "legacy-active");
-  assert.equal((await restarted.read()).settings.apiKey, "legacy-active");
+  await assert.rejects(restarted.credential({ ...target, action: "unlock" }), /Invalid credential request/);
+  assert.equal(await restarted.resolveSaved(target.id, target.baseUrl), "legacy-active");
+  assert.equal((await restarted.read()).settings.apiKey, "");
   await isolatedStore(file, null).credential({ ...target, action: "forget" });
   assert.doesNotMatch(fs.readFileSync(file, "utf8"), /encryptedSecret|legacy-active/);
 });
@@ -315,7 +363,8 @@ test("legacy HF token survives startup, unrelated saves and permission denial un
   assert.doesNotMatch(fs.readFileSync(file, "utf8"), /token-to-migrate/);
   const restarted = isolatedStore(file, vault, sanitizeAppSettings);
   assert.equal((await restarted.read()).settings.asr.hfToken, "");
-  assert.equal((await restarted.credential({ id: "pyannote", action: "unlock" })).value, "token-to-migrate");
+  assert.equal(await restarted.resolveSaved("pyannote"), "token-to-migrate");
+  assert.equal((await restarted.read()).settings.asr.hfToken, "");
 });
 
 test("failed encryption, a changed URL or a swapped credential cannot overwrite or leak a key", async () => {
@@ -332,13 +381,13 @@ test("failed encryption, a changed URL or a swapped credential cannot overwrite 
   assert.doesNotMatch(fs.readFileSync(file, "utf8"), /replacement|existing/);
   const other = "https://other.invalid";
   await store.update(s => ({ ...s, baseUrl: other, apiKey: "" }));
-  await assert.rejects(store.credential({ ...target, baseUrl: other, action: "unlock" }), /context/);
+  await assert.rejects(store.resolveSaved(target.id, other), /context/);
   await store.update(s => ({ ...s, baseUrl: target.baseUrl }));
-  assert.equal((await store.credential({ ...target, action: "unlock" })).value, "replacement");
+  assert.equal(await store.resolveSaved(target.id, target.baseUrl), "replacement");
   const raw = JSON.parse(fs.readFileSync(file, "utf8"));
   raw.provider = "claude";
   fs.writeFileSync(file, JSON.stringify(raw));
-  await assert.rejects(store.credential({ ...target, id: "claude", action: "unlock" }), /context/);
+  await assert.rejects(store.resolveSaved("claude", target.baseUrl), /context/);
   assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify(raw));
 });
 
