@@ -9,6 +9,7 @@
 <p align="center">
   <a href="README.en.md">English</a> ·
   <a href="#字幕工作流">字幕工作流</a> ·
+  <a href="#识别模型怎么选">识别模型怎么选</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/issues/new/choose">功能建议</a> ·
   <a href="SECURITY.md">安全反馈</a>
@@ -30,6 +31,19 @@ AI 字幕工坊把听写、校对、翻译和导出放在同一处。制作双�
 | 校对 | 分句试听，调整原文、断句和时间，按需使用 AI 校正 |
 | 翻译 | 选择本地模型或云端服务，对照原文编辑译文 |
 | 导出 | 保存原文、译文或双语字幕，支持 SRT、ASS、VTT，也可将字幕压入视频 |
+
+## 识别模型怎么选
+
+在「设置」→「语音识别」中先选引擎，再选模型。三种引擎都在本机运行。
+
+| 识别引擎 | 适合的素材 | 优势 | 局限 |
+| --- | --- | --- | --- |
+| [Whisper](https://github.com/openai/whisper) | 中英混说、语种不确定的视频 | 语言覆盖广，模型大小可选 | 小模型更容易听错，大模型耗时更长、内存占用更高 |
+| [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | 中、英、日、韩等语言的长访谈、课程 | 转写速度快，核显和纯 CPU 也有合适的型号 | 支持 14 种语言，Nano 版准确率略低 |
+| [FunASR Paraformer-zh](https://huggingface.co/funasr/paraformer-zh) | 普通话讲座、播客 | 针对普通话优化，CPU 上也能较快识别 | 中英频繁切换时，英文词容易识别错 |
+
+- **Whisper** 可先试 `small`。快速预览选 `tiny` 或 `base`，更看重准确率可试 `medium`、`large-v2` 或 `large-v3`。
+- 使用 **Cohere** 时，注重准确率可选 `Q5_K`，使用核显或显存有限可选 `Q4_K`，仅用 CPU 可选 `Nano Q8_0`。
 
 ## 界面预览
 

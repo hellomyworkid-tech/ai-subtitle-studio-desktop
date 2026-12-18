@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="README.md">简体中文</a> ·
+  <a href="#choosing-a-speech-recognition-model">Speech recognition models</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/issues/new/choose">Feature requests</a> ·
   <a href="SECURITY.md">Security</a>
@@ -33,6 +34,19 @@ The development build lets you replay a line of dialogue, correct the transcript
 | Review | Replay individual cues, adjust text and timing, and optionally use AI proofreading |
 | Translate | Choose a local model or cloud provider and edit translations alongside the original |
 | Export | Save original, translated, or bilingual subtitles in SRT, ASS, or VTT format, or burn captions into video |
+
+## Choosing a speech recognition model
+
+In **Settings → Speech recognition**, select an engine, then a model. All three engines run locally.
+
+| Engine | Best for | Strengths | Limitations |
+| --- | --- | --- | --- |
+| [Whisper](https://github.com/openai/whisper) | Mixed Mandarin and English, or an unknown language | Broad language coverage and a choice of model sizes | Smaller models make more mistakes. Larger ones take more time and memory. |
+| [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | Long interviews and lectures in languages such as Chinese, English, Japanese and Korean | Fast transcription, with options for integrated graphics and CPUs | Supports 14 languages. Nano sacrifices some accuracy. |
+| [FunASR Paraformer-zh](https://huggingface.co/funasr/paraformer-zh) | Mandarin lectures and podcasts | Optimized for Mandarin and fast on a CPU | Can mishear English words when speakers switch languages frequently |
+
+- **Whisper** — Start with `small`. Try `tiny` or `base` for a quick preview, or `medium`, `large-v2` or `large-v3` for higher accuracy.
+- **Cohere** — Choose `Q5_K` for accuracy, `Q4_K` for integrated graphics or limited VRAM, or `Nano Q8_0` for CPU-only use.
 
 ## Screenshots
 
