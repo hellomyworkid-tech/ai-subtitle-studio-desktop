@@ -485,7 +485,7 @@ test("process handlers: a throw while server.js loads fails the requiring test p
   fs.writeFileSync(brokenPath, `${source}\nmodule.exports.injectedLoadError = injectedUndefinedName;\n`);
   // server.js requires its sibling modules relative to itself.
   fs.mkdirSync(path.join(dir, "electron"));
-  for (const modulePath of ["local-llm.js", "crisp-asr.js", "electron/privacy.js", "electron/settings-store.js", "electron/cuda-runtime.js", "electron/resumable-download.js"]) {
+  for (const modulePath of ["local-llm.js", "crisp-asr.js", "electron/privacy.js", "electron/settings-store.js", "electron/cuda-runtime.js", "electron/resumable-download.js", "electron/speaker-models.js", "electron/speaker-runtime.js"]) {
     fs.copyFileSync(path.join(__dirname, "..", modulePath), path.join(dir, modulePath));
   }
 

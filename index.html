@@ -577,7 +577,7 @@
                       <span>分离引擎</span>
                       <select id="asrDiarizationEngine">
                         <option value="funasr" selected>cam++（默认，免注册）</option>
-                        <option value="pyannote">pyannote（多人·近距短句更强，需 HF token）</option>
+                        <option value="pyannote">pyannote（多人、短句）</option>
                       </select>
                     </label>
                     <label class="hidden" id="asrDiarizeDeviceOption">
@@ -588,6 +588,31 @@
                         <option value="cuda">强制 CUDA</option>
                       </select>
                     </label>
+                    <div class="asr-model-panel" id="speakerModelPanel">
+                      <div class="asr-model-row">
+                        <div class="speaker-model-summary">
+                          <strong id="speakerModelName">CAM++ 分离模型</strong>
+                          <span id="speakerModelState" role="status">检查中…</span>
+                        </div>
+                        <div class="asr-model-actions">
+                          <button class="secondary-button" type="button" id="refreshSpeakerModelsButton">刷新</button>
+                          <button class="primary-button" type="button" id="downloadSpeakerModelButton" aria-describedby="speakerModelStatus" disabled>下载模型</button>
+                          <button class="secondary-button danger-soft hidden" type="button" id="speakerModelStopButton" disabled>停止</button>
+                        </div>
+                      </div>
+                      <p class="settings-note" id="speakerModelStatus" role="status"></p>
+                      <div class="asr-runtime-row">
+                        <div class="speaker-model-summary">
+                          <strong id="speakerRuntimeName">分离环境</strong>
+                          <span id="speakerRuntimeState" role="status">检查中…</span>
+                        </div>
+                        <div class="asr-model-actions">
+                          <button class="primary-button" type="button" id="installSpeakerRuntimeButton" aria-describedby="speakerRuntimeStatus" disabled>安装环境</button>
+                          <button class="secondary-button danger-soft hidden" type="button" id="speakerRuntimeStopButton" disabled>停止</button>
+                        </div>
+                      </div>
+                      <p class="settings-note" id="speakerRuntimeStatus" role="status"></p>
+                    </div>
                     <div class="hidden" id="asrHfTokenOption">
                       <label>
                         <span>HF Token</span>

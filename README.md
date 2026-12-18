@@ -17,9 +17,9 @@
 
 **开发版 0.1.0**　[源码许可](LICENSE) · [构建说明](#构建桌面应用) · [数据与隐私](PRIVACY.md) · [第三方声明](NOTICE.md)
 
-**[下载 Windows x64 安装包](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.2/AI-Subtitle-Studio-0.1.0-Saved-Credentials-x64.exe)** · 0.1.0 Beta 2 · [更新说明与 SHA-256 校验文件](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.2)
+**[下载 Windows x64 安装包](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.3/AI-Subtitle-Studio-0.1.0-Speaker-Downloads-x64.exe)** · 0.1.0 Beta 3 · [更新说明与 SHA-256 校验文件](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.3)
 
-安装包未签名。从 Beta 1 升级时，请先退出程序（包括系统托盘），沿用原目录和安装范围[直接覆盖安装](#windows-覆盖升级)。**请勿先卸载旧版**。Beta 2 会自动保留模型、环境和设置，已记住的密钥可继续使用。
+安装包未签名。从 Beta 1 或 Beta 2 升级时，请先等正在安装的任务结束，退出程序（包括系统托盘），沿用原目录和安装范围[直接覆盖安装](#windows-覆盖升级)。**请勿先卸载旧版**。升级会保留模型、环境和设置。
 
 ## 字幕工作流
 
@@ -44,6 +44,12 @@ AI 字幕工坊把听写、校对、翻译和导出放在同一处。制作双�
 
 - **Whisper** 可先试 `small`。快速预览选 `tiny` 或 `base`，更看重准确率可试 `medium`、`large-v2` 或 `large-v3`。
 - 使用 **Cohere** 时，注重准确率可选 `Q5_K`，使用核显或显存有限可选 `Q4_K`，仅用 CPU 可选 `Nano Q8_0`。
+
+### 说话人分离
+
+在「设置」→「语音识别」里选择 CAM++ 或 pyannote，可分别点击「下载模型」和「安装环境」。两行都显示「已就绪」后即可使用。CAM++ 模型约 68 MB，免注册。pyannote 模型约 33 MB，首次下载需接受模型条款并填写 HF Token。
+
+Windows x64 版会按设备显示 PyTorch 组件大小。模型和 PyTorch 大文件下载支持暂停、停止和断点续传。校验和安装期间请等待完成。
 
 ## 界面预览
 

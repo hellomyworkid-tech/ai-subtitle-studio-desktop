@@ -2589,6 +2589,29 @@ a.result-item:hover {
   flex-shrink: 0;
 }
 
+#speakerModelPanel .asr-model-row {
+  align-items: center;
+  justify-content: space-between;
+}
+
+.speaker-model-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12px;
+  color: var(--st-ink);
+}
+
+#speakerModelState, #speakerRuntimeState {
+  color: var(--st-accent);
+  font-size: 12px;
+}
+
+#speakerModelState.ok, #speakerRuntimeState.ok { color: var(--st-success); }
+#speakerModelState.error, #speakerModelStatus.error,
+#speakerRuntimeState.error, #speakerRuntimeStatus.error { color: var(--st-danger); }
+
 .asr-model-actions {
   flex-wrap: wrap;
 }

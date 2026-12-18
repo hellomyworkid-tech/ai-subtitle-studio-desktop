@@ -626,6 +626,8 @@ test("a Cohere button click downloads the selected non-default variant, even aft
 });
 
 for (const [name, button, stop, status, endpoint, picker] of [
+  ["CAM++", "downloadSpeakerModelButton", "speakerModelStopButton", "speakerModelStatus", "/api/speaker-models/download", "asrDiarizationEngine"],
+  ["speaker runtime", "installSpeakerRuntimeButton", "speakerRuntimeStopButton", "speakerRuntimeStatus", "/api/speaker-runtime/install", "asrDiarizationEngine"],
   ["Cohere", "downloadCohereAsrButton", "cohereStopButton", "cohereAsrStatus", "/api/crisp-asr/download", "cohereAsrModel"],
   ["Whisper", "downloadAsrButton", "whisperStopButton", "whisperDownloadStatus", "/api/asr-models/download", "asrModel"],
   ["XXL", "downloadXxlEngineButton", "xxlStopButton", "xxlEngineStatus", "/api/xxl-engine/download"],
@@ -634,6 +636,8 @@ for (const [name, button, stop, status, endpoint, picker] of [
 ]) {
   test(name + " settings and log dock share one transfer, stop and resume the same payload", async () => {
     const responses = {
+      "/api/speaker-models": { models: { funasr: { ready: false, totalBytes: 67791553, missing: ["声纹提取"],
+        runtimes: { auto: { ready: false, device: "cpu", totalBytes: 621848264 } } } } },
       "/api/local-llm/status": localStatus({ downloaded: false }),
       "/api/crisp-asr/status": cohereStatus({ downloaded: false }),
       "/api/asr-models": { models: [{ id: "base", label: "base", downloaded: false }] },
@@ -700,7 +704,7 @@ for (const [name, button, stop, status, endpoint, picker] of [
     await retry;
     assert.equal(el(button).textContent, "重试");
     assert.equal(el("taskDownloadButton").textContent, "重试");
-    assert.equal(prompts, name === "Whisper" ? 0 : 1);
+    assert.equal(prompts, ["Whisper", "CAM++", "speaker runtime"].includes(name) ? 0 : 1);
     assert.equal(starts.length, 5);
     assert.equal(new Set(starts).size, 1);
     if (picker) {
@@ -1646,6 +1650,72 @@ test("migrating a disk HF token does not delete a different browser credential",
   assert.equal(page.element("#asrCredentialAction").textContent, "已记住");
   assert.match(sandbox.localStorage.getItem("aiSubtitleAsrSettings"), /other-copy/);
   assert.match(page.element("#credentialWarning").textContent, /另有一份旧密钥/);
+});
+
+test("a ready pyannote model is independent of CUDA installation, selecting CPU updates the environment only", async () => {
+  const { page } = startPage({ savedAsrSettings: { diarizationEngine: "pyannote" }, responses: {
+    "/api/speaker-models": { ok: true, models: { pyannote: {
+      ready: true, bytes: 32551947, totalBytes: 32551947, missing: [],
+      runtimes: {
+        auto: { ready: false, device: "cuda", totalBytes: 2453463384, partialBytes: 7e8 },
+        cpu: { ready: true, device: "cpu" }
+      }
+    } } }
+  } });
+  await settle();
+  const el = id => page.element("#" + id);
+  assert.match(el("speakerModelState").textContent, /已就绪/);
+  assert.equal(el("downloadSpeakerModelButton").disabled, true);
+  assert.match(el("speakerRuntimeName").textContent, /CUDA/);
+  assert.match(el("speakerRuntimeStatus").textContent, /2.45 GB.*700 MB/);
+  assert.equal(el("installSpeakerRuntimeButton").textContent, "继续安装");
+  el("asrDiarizeDevice").value = "cpu";
+  page.listeners("#asrDiarizeDevice").change[0]();
+  assert.match(el("speakerRuntimeName").textContent, /CPU/);
+  assert.equal(el("installSpeakerRuntimeButton").disabled, true);
+  assert.equal(el("speakerRuntimeState").textContent, "已就绪");
+});
+
+test("speaker models switch independently of ASR and use the current HF key only for pyannote", async () => {
+  const models = {
+    funasr: { ready: true, bytes: 67791553, totalBytes: 67791553, missing: [] },
+    pyannote: { ready: false, partialBytes: 5e6, totalBytes: 32551947, needsToken: true, missing: ["声纹提取"] }
+  };
+  const { page, sandbox } = startPage({ responses: {
+    "/api/speaker-models": { ok: true, models },
+    "/api/app-settings": { ok: true, settings: { updatedAt: 1, asr: { diarize: false } },
+      credentials: { pyannote: { kind: "locked", baseUrl: "" } } }
+  } });
+  await settle();
+  const el = id => page.element("#" + id);
+  const button = el("downloadSpeakerModelButton");
+  assert.match(el("speakerModelState").textContent, /已就绪.*68 MB/);
+  assert.equal(button.disabled, true);
+  el("asrDiarizationEngine").value = "pyannote";
+  page.listeners("#asrDiarizationEngine").change[0]();
+  await settle();
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "继续下载");
+  assert.match(el("speakerModelStatus").textContent, /已缓存.*声纹提取/);
+  const requests = [];
+  sandbox.fetch = async (url, options) => {
+    if (url === "/api/speaker-models/download") {
+      requests.push(JSON.parse(options.body));
+      if (requests.length === 1) return { ok: false, json: async () => ({ error: "授权失败" }) };
+      models.pyannote = { ready: true, totalBytes: 32551947, missing: [] };
+    }
+    return { ok: true, json: async () => ({ ok: true, models }) };
+  };
+  await page.listeners("#downloadSpeakerModelButton").click[0]();
+  assert.deepEqual(requests[0], { engine: "pyannote", useSavedHfToken: true });
+  assert.equal(button.textContent, "重试");
+  el("asrHfToken").value = "temporary";
+  assert.equal(JSON.stringify(sandbox.speakerModelPayload("funasr")), '{"engine":"funasr"}');
+  await page.listeners("#downloadSpeakerModelButton").click[0]();
+  assert.deepEqual(requests[1], { engine: "pyannote", hfToken: "temporary" });
+  assert.match(el("speakerModelState").textContent, /已就绪.*33 MB/);
+  assert.equal(button.disabled, true);
+  assert.equal(el("asrDiarize").checked, false);
 });
 
 test("remembered cloud and HF credentials work on launch without unlocking or filling password fields", async () => {

@@ -4,6 +4,8 @@ const { childEnvironment, redactDiagnostic } = require("./electron/privacy");
 const fs = require("node:fs");
 const http = require("node:http");
 const { downloadVerifiedFile } = require("./electron/resumable-download");
+const { createSpeakerModels, SPEAKER_CATALOG } = require("./electron/speaker-models");
+const speakerRuntime = require("./electron/speaker-runtime");
 const os = require("node:os");
 const path = require("node:path");
 const localLlm = require("./local-llm.js");
@@ -20,6 +22,7 @@ const translationDir = path.join(dataDir, "translations");
 const exportDir = path.join(dataDir, "exports");
 const onlineVideoDir = path.join(dataDir, "online-videos");
 const modelDir = path.join(dataDir, "models");
+const torchWheelDir = path.join(dataDir, ".torch-wheels");
 const binDir = path.join(dataDir, "bin");
 const ffmpegBundleDir = path.join(binDir, "ffmpeg");
 // Pin executable archives independently of their download host. The FFmpeg
@@ -133,6 +136,12 @@ if (!process.env.HF_HOME && userHomeDir) {
 if (!process.env.HF_HUB_CACHE && process.env.HF_HOME) {
   process.env.HF_HUB_CACHE = path.join(process.env.HF_HOME, "hub");
 }
+const speakerModels = createSpeakerModels({
+  modelDir, hfCache: getPyannoteModelCacheDir(),
+  hfFallbacks: process.env.SUBTITLE_DESKTOP_SHELL === "1" ? getHuggingFaceCacheRoots().slice(1) : [],
+  msCache: process.env.MODELSCOPE_CACHE || path.join(userHomeDir, ".cache", "modelscope", "hub"),
+  writeAtomic: writeFileAtomic
+});
 
 // The running server (Electron, `node server.js`) logs stray async errors and
 // keeps serving. A test import (SUBTITLE_NO_LISTEN) keeps Node's defaults: a
@@ -302,6 +311,18 @@ async function handleRequest(req, res) {
 
     if (req.method === "POST" && req.url === "/api/asr-models/delete") {
       return handleDeleteAsrModel(req, res);
+    }
+
+    if (req.method === "GET" && req.url === "/api/speaker-models") {
+      return handleSpeakerModelStatus(req, res);
+    }
+
+    if (req.method === "POST" && req.url === "/api/speaker-models/download") {
+      return runDownloadTask(req, res, handleDownloadSpeakerModel);
+    }
+
+    if (req.method === "POST" && req.url === "/api/speaker-runtime/install") {
+      return runDownloadTask(req, res, handleInstallSpeakerRuntime);
     }
 
     if (req.method === "POST" && req.url === "/api/denoise-install") {
@@ -1213,12 +1234,14 @@ async function runDownloadTask(req, res, handler) {
   }
 }
 
-function taskDownloader(taskId, label) {
+function taskDownloader(taskId, label, offset = 0, bundleBytes = 0) {
   return async options => {
     const transfer = activeDownloads.get(taskId);
     let last = 0, lastBytes = 0, speed = 0;
     const publish = (phase, bytes, totalBytes, retries = 0) => {
       if (!taskId) return;
+      bytes += offset;
+      totalBytes = bundleBytes || totalBytes;
       const now = Date.now();
       if (phase === "download" && last && now - last < 500 && bytes !== totalBytes) return;
       if (last && now > last) speed = Math.max(0, (bytes - lastBytes) * 1000 / (now - last));
@@ -1240,10 +1263,123 @@ function taskDownloader(taskId, label) {
       },
       onProgress: (bytes, total, retries) => publish("download", bytes, total, retries)
     });
-    if (taskId) activeTaskProgress.set(taskId, { ...activeTaskProgress.get(taskId),
-      phase: "install", detail: label + " 校验通过，正在安装…" });
+    if (taskId && (!bundleBytes || offset + options.bytes === bundleBytes)) {
+      activeTaskProgress.set(taskId, { ...activeTaskProgress.get(taskId),
+        phase: "install", detail: label + " 校验通过，正在安装…" });
+    }
     return result;
   };
+}
+
+function speakerRuntimeStates(engine) {
+  const pyannote = engine === "pyannote";
+  const python = pyannote ? getPyannotePythonPath() : getFunAsrPythonPath();
+  const marker = fs.existsSync(python) && readDepsSentinel(depsSentinelPathForPython(python));
+  const states = {};
+  for (const selected of ["auto", "cpu", "cuda"]) {
+    let device = pyannote ? resolveDiarizationDevice({ diarizeDevice: selected }) : "cpu";
+    const flavor = pyannote ? resolvePyannoteTorchFlavor(device) : "funasr";
+    const cached = marker?.["pyannote-runtime"];
+    const ready = pyannote ? cached?.hash === pyannoteFingerprint(flavor, device) :
+      marker?.["funasr-runtime"]?.hash === depsFingerprint(FUNASR_DEPENDENCY_PACKAGES) &&
+      marker?.["diarization-runtime"]?.hash === depsFingerprint(DIARIZATION_DEPENDENCY_PACKAGES);
+    if (ready && pyannote) device = pyannoteRunDevice(device, cached.device);
+    const size = !ready && process.platform === "win32" && process.arch === "x64"
+      ? speakerRuntime.wheelStatus(speakerRuntime.wheelPlan(flavor, torchWheelDir)) : {};
+    states[selected] = { ready, device, ...size };
+  }
+  return states;
+}
+
+function speakerInstallProgress(taskId, detail) {
+  const transfer = activeDownloads.get(taskId);
+  if (!transfer || transfer.handler !== handleInstallSpeakerRuntime) return;
+  transfer.controller.signal.throwIfAborted();
+  transfer.locked = true;
+  setTaskProgress(taskId, activeTaskProgress.get(taskId)?.percent || 0, detail, { phase: "install" });
+}
+
+async function handleInstallSpeakerRuntime(req, res) {
+  const config = await readJsonBody(req);
+  const engine = config?.engine;
+  if (!["funasr", "pyannote"].includes(engine)) return sendJson(res, 400, { error: "请选择分离引擎。" });
+  const taskId = getTaskId(req);
+  setTaskProgress(taskId, 0, "正在准备分离环境…");
+  try {
+    if (engine === "pyannote") {
+      const python = await ensurePyannotePython(taskId);
+      await ensurePyannoteDependencies(python, taskId, { device: resolveDiarizationDevice(config) });
+    } else {
+      const python = await ensureFunAsrRuntime(taskId);
+      await ensureDiarizationDependencies(python, taskId);
+    }
+    const state = speakerRuntimeStates(engine)[normalizeDiarizeDevice(config.diarizeDevice)];
+    if (!state.ready) throw new Error("分离环境未通过检查，请重试。");
+    return sendJson(res, 200, { ok: true, state });
+  } catch (error) {
+    if (activeDownloads.get(taskId)?.controller.signal.aborted) throw error;
+    const detail = redactDiagnostic(error.message, [apiToken]).split("\n").at(-1).slice(0, 160);
+    const message = error.code === "ENOSPC" ? "磁盘空间不足，请清理后重试。" :
+      "分离环境安装失败，请查看运行日志并重试。" + detail;
+    appendTaskLog(taskId, message);
+    return sendJson(res, 400, { error: message });
+  }
+}
+
+async function handleSpeakerModelStatus(_req, res) {
+  res.setHeader?.("Cache-Control", "no-store");
+  const models = {};
+  for (const engine of ["funasr", "pyannote"]) {
+    try {
+      models[engine] = (await speakerModels.inspect(engine)).status;
+    } catch {
+      models[engine] = { error: "无法检查分离模型，请检查缓存目录权限后刷新。" };
+    }
+    try {
+      models[engine].runtimes = speakerRuntimeStates(engine);
+    } catch {
+      models[engine].runtimeError = "无法检查分离环境，请检查目录权限后刷新。";
+    }
+  }
+  return sendJson(res, 200, { ok: true, models });
+}
+
+// Manual prefetch and first use share the same manifest, partial files and
+// destination. During recognition, the ASR task keeps ownership of its dock.
+async function prepareSpeakerModels(engine, config, taskId, manual = false) {
+  const name = engine === "pyannote" ? "pyannote" : "CAM++";
+  const signal = manual ? activeDownloads.get(taskId)?.controller.signal : undefined;
+  return speakerModels.prepare(engine, {
+    signal,
+    getToken: () => resolveHfDownloadToken(config, false),
+    transfer(label, offset, total, file) {
+      const options = { ...file, signal, isCancelled: () => isTaskCancelled(taskId),
+        log: line => { if (!line.startsWith("下载完成")) appendTaskLog(taskId, line); } };
+      if (manual) return taskDownloader(taskId, name + " · " + label, offset, total)(options);
+      appendTaskLog(taskId, name + " 正在下载" + label + " · " + path.basename(file.destPath));
+      return downloadVerifiedFile(options);
+    }
+  });
+}
+
+async function handleDownloadSpeakerModel(req, res) {
+  const config = await readJsonBody(req);
+  const engine = config?.engine;
+  if (!["funasr", "pyannote"].includes(engine)) return sendJson(res, 400, { error: "请选择分离引擎。" });
+  const taskId = getTaskId(req);
+  setTaskProgress(taskId, 0, "正在检查本地分离模型…");
+  try {
+    const { status } = await prepareSpeakerModels(engine, config, taskId, true);
+    if (!status.ready) throw new Error("分离模型不完整，请重新下载。");
+    appendTaskLog(taskId, "说话人分离模型已就绪，文件校验通过。");
+    return sendJson(res, 200, { ok: true, status });
+  } catch (error) {
+    if (activeDownloads.get(taskId)?.controller.signal.aborted) throw error;
+    const message = error.code === "ENOSPC" ? "磁盘空间不足，请清理后继续下载。" :
+      error.code ? "无法写入分离模型，请检查缓存目录权限后重试。" : error.message;
+    appendTaskLog(taskId, "分离模型下载失败 · " + message);
+    return sendJson(res, 400, { error: message });
+  }
 }
 
 async function handleDownloadAsrModel(req, res) {
@@ -5036,6 +5172,51 @@ const FUNASR_TORCH_PACKAGES = ["torch==2.8.0", "torchaudio==2.8.0"];
 // pyannote.audio, see PYANNOTE_DEPENDENCY_PACKAGES).
 const FUNASR_RUNTIME_PACKAGES = ["funasr", "modelscope", ...FUNASR_TORCH_PACKAGES];
 
+// On Windows, feeding uv the index directly can spend minutes resolving, then
+// restart a multi-GB download after a TLS error. Verify and resume the two
+// exact wheels first. uv/pip still resolve their small dependencies normally.
+async function ensureWindowsTorch(pythonPath, taskId, flavor, reinstall = false) {
+  const plan = speakerRuntime.wheelPlan(flavor, torchWheelDir);
+  const transfer = activeDownloads.get(taskId);
+  const signal = transfer?.controller.signal;
+  const packages = flavor === "funasr" ? FUNASR_TORCH_PACKAGES : PYANNOTE_TORCH_PACKAGES[flavor];
+  let localFiles = null;
+  const install = async () => {
+    localFiles = await speakerRuntime.fetchWheels(plan, async (file, offset, total) => {
+      const label = file === plan[0] ? "PyTorch" : "TorchAudio";
+      appendTaskLog(taskId, label + " · " + formatBytes(file.bytes) + " · 支持断点续传");
+      const log = line => appendTaskLog(taskId, line);
+      if (transfer) return taskDownloader(taskId, label, offset, total)({ ...file, log });
+      let last = 0;
+      await downloadVerifiedFile({
+        ...file, log, isCancelled: () => isTaskCancelled(taskId),
+        onProgress(bytes) {
+          if (Date.now() - last < 10000) return;
+          last = Date.now();
+          log(label + " · " + formatBytes(offset + bytes) + " / " + formatBytes(total));
+        }
+      });
+    }, signal);
+    if (isTaskCancelled(taskId)) throw new Error("已取消分离环境安装。");
+    speakerInstallProgress(taskId, "正在安装已校验的 PyTorch 和 TorchAudio…");
+    await installPythonPackages(pythonPath, localFiles, {
+      taskId, reinstall, label: "分离环境 PyTorch", timeoutMs: 40 * 60 * 1000
+    });
+  };
+  if (reinstall) await install();
+  else await ensurePythonDependencies(pythonPath, ["torch", "torchaudio"], packages,
+    { taskId, label: "分离环境 PyTorch", installFn: install });
+  return localFiles;
+}
+
+function clearInstalledTorchWheels(files) {
+  // Only clean this app's verified staging files after the environment passed.
+  for (const file of files || []) {
+    if (path.dirname(file) !== torchWheelDir) continue;
+    try { fs.unlinkSync(file); } catch { /* A locked cache file is harmless. */ }
+  }
+}
+
 async function ensureFunAsrDependencies(pythonPath, taskId) {
   const sentinelPath = depsSentinelPathForPython(pythonPath);
   const fingerprint = depsFingerprint(FUNASR_DEPENDENCY_PACKAGES);
@@ -5046,7 +5227,9 @@ async function ensureFunAsrDependencies(pythonPath, taskId) {
     // torch/torchaudio from the CPU wheel index (smaller, no CUDA toolchain),
     // then funasr + modelscope from the default index. Installed on demand so
     // the base package stays lean (mirrors yt-dlp / audio-separator).
-    await ensurePythonDependencies(
+    const pinned = speakerRuntime.hasPinnedRuntime(pythonPath);
+    const wheels = pinned ? await ensureWindowsTorch(pythonPath, taskId, "funasr") : null;
+    if (!pinned) await ensurePythonDependencies(
       pythonPath,
       ["torch", "torchaudio"],
       FUNASR_TORCH_PACKAGES,
@@ -5054,13 +5237,15 @@ async function ensureFunAsrDependencies(pythonPath, taskId) {
     );
     // Workaround must run BEFORE the funasr install on the pip path (see above);
     // with uv it is a no-op.
+    speakerInstallProgress(taskId, "正在安装 FunASR 依赖…");
     await ensureAliyunSdkCoreBuildable(pythonPath, taskId);
     await ensurePythonDependencies(
       pythonPath,
       ["funasr", "modelscope"],
-      FUNASR_RUNTIME_PACKAGES,
+      wheels ? ["funasr", "modelscope", ...wheels] : FUNASR_RUNTIME_PACKAGES,
       { taskId, label: "FunASR runtime", timeoutMs: 40 * 60 * 1000 }
     );
+    clearInstalledTorchWheels(wheels);
   } catch (error) {
     if (sentinelPath) {
       clearDepsSentinel(sentinelPath, "funasr-runtime");
@@ -5204,6 +5389,7 @@ const DIARIZATION_DEPENDENCY_IMPORTS = [
 ];
 
 async function ensureDiarizationDependencies(pythonPath, taskId) {
+  speakerInstallProgress(taskId, "正在检查 CAM++ 分离依赖…");
   const sentinelPath = depsSentinelPathForPython(pythonPath);
   const fingerprint = depsFingerprint(DIARIZATION_DEPENDENCY_PACKAGES);
   if (sentinelPath && isDepsSentinelFresh(sentinelPath, "diarization-runtime", fingerprint)) {
@@ -5281,7 +5467,8 @@ async function runFunAsrSpeakerDiarization(job, asrConfig, taskId) {
   try {
     const pythonPath = await ensureFunAsrRuntime(taskId);
     await ensureDiarizationDependencies(pythonPath, taskId);
-    appendTaskLog(taskId, "Speaker diarization: cam++ starting (first run downloads the model).");
+    const { dirs: localModels } = await prepareSpeakerModels("funasr", {}, taskId);
+    appendTaskLog(taskId, "Speaker diarization: cam++ starting.");
     try {
       fs.unlinkSync(outPath);
     } catch {}
@@ -5289,6 +5476,7 @@ async function runFunAsrSpeakerDiarization(job, asrConfig, taskId) {
     // fallback channel now; the --out file (read first, below) is authoritative.
     const result = await runPython(pythonPath, [
       path.join(scriptsDir, "diarize_funasr.py"),
+      "--local-models", ...localModels,
       "--audio", job.audioPath,
       "--out", outPath,
       "--device", getFunAsrDevice(),
@@ -5318,8 +5506,8 @@ async function runFunAsrSpeakerDiarization(job, asrConfig, taskId) {
 // wheels with torch/torchaudio 2.7.1 on Blackwell GPUs — see
 // PYANNOTE_TORCH_PACKAGES) + pyannote.audio==3.4.0 + huggingface_hub==0.25.2
 // (4.x pulls speechbrain/k2 which break on Windows; newer hub releases reject
-// use_auth_token). The HF token only ever travels through the child process
-// environment — never the command line, jobs.json, sidecars or logs.
+// use_auth_token). Only the model downloader receives the HF token.
+// The inference process, jobs.json, sidecars and logs do not need one.
 // ---------------------------------------------------------------------------
 
 function getPyannoteVenvDir() {
@@ -5581,12 +5769,16 @@ function runPyannoteCudaSmokeCheck(pythonPath) {
 // exact set (and torch flavor) that verified OK.
 const PYANNOTE_DEPENDENCY_PACKAGES = ["pyannote.audio==3.4.0", "huggingface_hub==0.25.2", "soundfile"];
 
+function pyannoteFingerprint(flavor, device) {
+  return depsFingerprint([...PYANNOTE_DEPENDENCY_PACKAGES, ...PYANNOTE_TORCH_PACKAGES[flavor],
+    "device:" + (device === "cuda" ? "cuda" : "cpu")]);
+}
+
 async function ensurePyannoteDependencies(pythonPath, taskId, options = {}) {
   const requestedDevice = options.device === "cuda" ? "cuda" : "cpu";
   const torchFlavor = resolvePyannoteTorchFlavor(requestedDevice, options.gpuInfo);
-  const torchPackages = PYANNOTE_TORCH_PACKAGES[torchFlavor];
   const sentinelPath = depsSentinelPathForPython(pythonPath);
-  const fingerprint = depsFingerprint([...PYANNOTE_DEPENDENCY_PACKAGES, ...torchPackages, `device:${requestedDevice}`]);
+  const fingerprint = pyannoteFingerprint(torchFlavor, requestedDevice);
   if (sentinelPath) {
     const cached = readDepsSentinel(sentinelPath)?.["pyannote-runtime"];
     if (cached && cached.hash === fingerprint && ["cpu", "cuda"].includes(cached.device)) {
@@ -5597,15 +5789,21 @@ async function ensurePyannoteDependencies(pythonPath, taskId, options = {}) {
   const installPackages = options.installPackages || installPythonPackages;
   const ensureDependencies = options.ensureDependencies || ensurePythonDependencies;
   const cudaSmokeCheck = options.runCudaSmokeCheck || runPyannoteCudaSmokeCheck;
+  const pinned = !options.ensureDependencies && !options.installPackages && speakerRuntime.hasPinnedRuntime(pythonPath);
+  const staged = [];
   const finish = (device) => {
     if (sentinelPath) {
       writeDepsSentinel(sentinelPath, "pyannote-runtime", { hash: fingerprint, device });
     }
+    clearInstalledTorchWheels(staged);
     return device;
   };
   try {
     const plan = planPyannoteTorchInstall(options.device, getInstalled(pythonPath), options.gpuInfo);
-    if (plan.needsReinstall) {
+    if (pinned) {
+      const wheels = await ensureWindowsTorch(pythonPath, taskId, plan.flavor, plan.needsReinstall);
+      if (wheels) staged.push(...wheels);
+    } else if (plan.needsReinstall) {
       appendTaskLog(
         taskId,
         plan.device === "cuda"
@@ -5636,11 +5834,12 @@ async function ensurePyannoteDependencies(pythonPath, taskId, options = {}) {
     // pyannote.audio stopped importing). With them a broken venv heals; on
     // Windows CUDA, pass the PyTorch wheel index as an extra index so healing
     // never replaces CUDA torch with PyPI's CPU build.
-    const cudaIndexOptions = plan.device === "cuda" ? { extraIndexUrl: plan.indexUrl } : {};
+    speakerInstallProgress(taskId, "正在安装并验证 pyannote 依赖…");
+    const cudaIndexOptions = plan.device === "cuda" && !staged.length ? { extraIndexUrl: plan.indexUrl } : {};
     await ensureDependencies(
       pythonPath,
       ["pyannote.audio", "huggingface_hub", "soundfile"],
-      [...PYANNOTE_DEPENDENCY_PACKAGES, ...plan.packages],
+      [...PYANNOTE_DEPENDENCY_PACKAGES, ...(staged.length ? staged : plan.packages)],
       { taskId, label: "pyannote runtime", timeoutMs: 40 * 60 * 1000, ...cudaIndexOptions }
     );
     if (plan.device !== "cuda") {
@@ -5650,7 +5849,9 @@ async function ensurePyannoteDependencies(pythonPath, taskId, options = {}) {
       return finish("cuda");
     }
     appendTaskLog(taskId, "pyannote: CUDA smoke check failed (torch.cuda.is_available() is false); reinstalling the CPU torch build and continuing on CPU.");
-    await installPythonPackagesWithIndexFallback(pythonPath, PYANNOTE_TORCH_PACKAGES.cpu, {
+    if (pinned) {
+      staged.push(...await ensureWindowsTorch(pythonPath, taskId, "cpu", true));
+    } else await installPythonPackagesWithIndexFallback(pythonPath, PYANNOTE_TORCH_PACKAGES.cpu, {
       taskId,
       label: "pyannote runtime (torch CPU fallback)",
       indexUrl: PYANNOTE_TORCH_INDEX_URLS.cpu,
@@ -5676,16 +5877,9 @@ function getPyannoteModelCacheDir() {
   return getHuggingFaceCacheRoots()[0];
 }
 
-// Full per-repo file manifest — MUST mirror REPOS in
-// scripts/download_pyannote_model.py. A repo counts as cached only when some
-// snapshot holds EVERY listed file, present and non-empty: checking just
-// config.yaml let a half-downloaded snapshot (killed mid pytorch_model.bin)
-// poison the cache and send the offline run into a missing-file crash.
-const PYANNOTE_MODEL_REPO_FILES = {
-  "pyannote/speaker-diarization-3.1": ["config.yaml"],
-  "pyannote/segmentation-3.0": ["config.yaml", "pytorch_model.bin"],
-  "pyannote/wespeaker-voxceleb-resnet34-LM": ["config.yaml", "pytorch_model.bin"]
-};
+const PYANNOTE_MODEL_REPO_FILES = Object.fromEntries(
+  SPEAKER_CATALOG.pyannote.map(group => [group.repo, group.files.map(([name]) => name)])
+);
 
 // A repo counts as cached when some snapshot holds its complete file set (the
 // refs+snapshots layout both our predownload and huggingface_hub write).
@@ -5708,34 +5902,6 @@ function hasPyannoteModelCache(cacheDir) {
   });
 }
 
-// Only the explicit downloader receives a credential. Inference is cache-only.
-async function ensurePyannoteModels(pythonPath, cacheDir, hfToken, taskId) {
-  if (hasPyannoteModelCache(cacheDir)) {
-    return true;
-  }
-  appendTaskLog(taskId, "pyannote: downloading the gated models (first run only).");
-  try {
-    const result = await runPython(pythonPath, [
-      path.join(scriptsDir, "download_pyannote_model.py"),
-      "--cache", cacheDir
-    ], {
-      taskId,
-      jobId: "",
-      preserveTaskProgress: true,
-      env: { HF_TOKEN: hfToken, HF_ENDPOINT: "https://huggingface.co" },
-      timeoutMs: 30 * 60 * 1000
-    });
-    if (!result || result.ok === false) {
-      appendTaskLog(taskId, `pyannote model predownload failed: ${result?.error || "unknown error"}.`);
-      return hasPyannoteModelCache(cacheDir);
-    }
-  } catch (error) {
-    appendTaskLog(taskId, `pyannote model predownload failed: ${error.message}.`);
-    return hasPyannoteModelCache(cacheDir);
-  }
-  return hasPyannoteModelCache(cacheDir);
-}
-
 async function resolveHfDownloadToken(config, cached, store = appStore) {
   if (cached) return "";
   const temporary = String(config.hfToken || "").trim();
@@ -5750,13 +5916,8 @@ async function resolveHfDownloadToken(config, cached, store = appStore) {
 async function runPyannoteSpeakerDiarization(job, asrConfig, taskId) {
   const outPath = path.join(transcriptDir, `${job.id}.diarization.json`);
   try {
-    const cacheDir = getPyannoteModelCacheDir();
-    const cached = hasPyannoteModelCache(cacheDir);
-    const hfToken = await resolveHfDownloadToken(asrConfig, cached);
-    if (!hfToken && !cached) {
-      appendTaskLog(taskId, "pyannote 说话人分离需要 Hugging Face 只读 token(在识别设置中填写);当前未提供,改用 cam++。");
-      return null;
-    }
+    const { hub: cacheDir } = await prepareSpeakerModels("pyannote", asrConfig, taskId);
+    if (!hasPyannoteModelCache(cacheDir)) throw new Error("pyannote 模型缓存不完整。");
     const pythonPath = await ensurePyannotePython(taskId);
     // resolveDiarizationDevice applies the config / DIARIZE_DEVICE env / auto
     // probe; ensurePyannoteDependencies may still hand back "cpu" when the
@@ -5764,10 +5925,6 @@ async function runPyannoteSpeakerDiarization(job, asrConfig, taskId) {
     // the --device value.
     const requestedDevice = resolveDiarizationDevice(asrConfig);
     const device = pyannoteRunDevice(requestedDevice, await ensurePyannoteDependencies(pythonPath, taskId, { device: requestedDevice }));
-    if (!await ensurePyannoteModels(pythonPath, cacheDir, hfToken, taskId)) {
-      appendTaskLog(taskId, "pyannote 模型下载不完整，请检查 Hugging Face 官方站点连接、模型授权与只读令牌。改用 cam++。");
-      return null;
-    }
     appendTaskLog(taskId, `Speaker diarization: pyannote starting (${device === "cuda" ? "CUDA" : device === "mps" ? "Apple GPU" : "CPU, roughly half realtime"}).`);
     try {
       fs.unlinkSync(outPath);
@@ -21230,6 +21387,8 @@ function sendJson(res, status, payload) {
 }
 
 module.exports = {
+  handleSpeakerModelStatus,
+  handleDownloadSpeakerModel,
   handleInstallCuda,
   runDownloadTask,
   taskDownloader,

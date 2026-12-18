@@ -16,11 +16,11 @@
 
 **Development version 0.1.0**　Source is available under [GPL-3.0-only](LICENSE). See the [third-party notices](NOTICE.md) and [privacy guide](PRIVACY.md).
 
-**[Download the Windows x64 installer](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.2/AI-Subtitle-Studio-0.1.0-Saved-Credentials-x64.exe)** · 0.1.0 Beta 2 · [Release notes and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.2)
+**[Download the Windows x64 installer](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.3/AI-Subtitle-Studio-0.1.0-Speaker-Downloads-x64.exe)** · 0.1.0 Beta 3 · [Release notes and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.3)
 
-This installer is unsigned. Upgrading from Beta 1 preserves models, runtimes, settings and unfinished downloads. The app automatically uses saved credentials on demand under the same Windows account.
+This installer is unsigned. Upgrading from Beta 1 or Beta 2 preserves models, runtimes and settings. The app automatically uses saved credentials on demand under the same Windows account.
 
-Quit the app, including the tray instance. Run the new installer with the same destination and user scope. **Do not uninstall the previous version first.** A standalone uninstall removes the installation folder, including `data`.
+Let any installation in progress finish, then quit the app, including the tray instance. Run the new installer with the same destination and user scope. **Do not uninstall the previous version first.** A standalone uninstall removes the installation folder, including `data`.
 
 If power is lost during the upgrade, run the new installer again at the same location. The installer can restore the sibling `ai-subtitle-studio.upgrade-data-*` folder. If both folders exist, setup stops so you can check both copies.
 
@@ -47,6 +47,12 @@ In **Settings → Speech recognition**, select an engine, then a model. All thre
 
 - **Whisper** — Start with `small`. Try `tiny` or `base` for a quick preview, or `medium`, `large-v2` or `large-v3` for higher accuracy.
 - **Cohere** — Choose `Q5_K` for accuracy, `Q4_K` for integrated graphics or limited VRAM, or `Nano Q8_0` for CPU-only use.
+
+### Speaker diarization
+
+In **Settings → Speech recognition**, choose CAM++ or pyannote. Download the model and install the runtime separately. Both rows should show **Ready**. CAM++ needs about 68 MB of model files and no account. The pyannote models need about 33 MB. For the first download, accept the model terms and enter a Hugging Face token.
+
+On Windows x64, the app shows the PyTorch download size for the selected device. You can pause, stop and resume model and PyTorch downloads. Wait for verification and installation to finish.
 
 ## Screenshots
 

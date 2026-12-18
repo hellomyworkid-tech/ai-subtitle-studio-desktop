@@ -36,11 +36,12 @@ function fileSize(file) {
   return fs.statSync(file, { throwIfNoEntry: false })?.size || 0;
 }
 
-async function fetchIntoPart(url, file, { signal, onStart, onData, bytes, maxRedirects = 6, httpsOnly }) {
+async function fetchIntoPart(url, file, { signal, onStart, onData, bytes, maxRedirects = 6, httpsOnly, hfToken }) {
   const start = fileSize(file);
   const headers = { "User-Agent": "ai-subtitle-studio", "Accept-Encoding": "identity" };
   if (start) headers.Range = "bytes=" + start + "-";
   let source = checkSource(url, !httpsOnly);
+  if (hfToken && source.origin === "https://huggingface.co") headers.Authorization = "Bearer " + hfToken;
   for (let redirects = 0; ; redirects++) {
     const response = await new Promise((resolve, reject) => {
       const client = source.protocol === "https:" ? https : http;
@@ -56,7 +57,10 @@ async function fetchIntoPart(url, file, { signal, onStart, onData, bytes, maxRed
     try {
       if (statusCode >= 300 && statusCode < 400 && h.location) {
         if (redirects >= maxRedirects) throw new Error("重定向次数过多");
-        source = checkSource(new URL(h.location, source), source.protocol === "http:");
+        const next = checkSource(new URL(h.location, source), source.protocol === "http:");
+        // Hugging Face redirects to signed CDN URLs. Never send the token there.
+        if (next.origin !== source.origin) delete headers.Authorization;
+        source = next;
         continue;
       }
       // A complete, uncommitted archive may be left after an interruption.
@@ -113,7 +117,7 @@ function shortReason(error) {
 }
 
 async function downloadVerifiedFile({ urls, destPath, bytes = 0, sha256, onProgress, isCancelled, signal,
-  fetchPart = fetchIntoPart, log, onStage, httpsOnly = false, maxRedirects }) {
+  fetchPart = fetchIntoPart, log, onStage, httpsOnly = false, maxRedirects, hfToken }) {
   for (const url of urls) checkSource(url, !httpsOnly);
   if (!urls.length || !/^[\da-f]{64}$/i.test(sha256)) throw new Error("缺少下载源或 SHA-256 校验值。");
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
@@ -133,15 +137,19 @@ async function downloadVerifiedFile({ urls, destPath, bytes = 0, sha256, onProgr
     let error;
     try {
       await fetchPart(url, file, {
-        signal, isCancelled, maxRedirects, httpsOnly, bytes: total,
+        signal, isCancelled, maxRedirects, httpsOnly, bytes: total, hfToken,
         onStart(offset, size) { received = offset; total ||= size; },
         onData(length) {
           received += length;
+          checkCancelled();
           onProgress?.(received, total, retries);
         }
       });
       if (!total && fileSize(file)) total = fileSize(file);
     } catch (err) {
+      if (hfToken && /^HTTP (401|403)$/.test(err.message)) {
+        throw new Error("Hugging Face 拒绝访问，请检查只读令牌及两个 pyannote 模型的授权。");
+      }
       if (["EACCES", "EPERM", "ENOSPC", "EROFS", "EIO", "EBUSY"].includes(err.code)) throw err;
       error = err;
     }

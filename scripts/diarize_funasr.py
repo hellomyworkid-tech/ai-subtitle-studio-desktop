@@ -15,6 +15,8 @@ Contract with server.js:
 import argparse
 import json
 import sys
+import tempfile
+from pathlib import Path
 
 
 def emit_error(message: str, code: int) -> int:
@@ -217,12 +219,28 @@ def probe_audio_seconds(audio_path: str, turns: list[dict]) -> float:
     return max((turn["end"] for turn in turns), default=0.0)
 
 
+def load_local_pipeline(pipeline, task, directories, device):
+    """Resolve the three nested pipelines locally, without editing shared caches."""
+    root, speaker, locator, vad = map(Path, directories)
+    config = json.loads((root / "configuration.json").read_text(encoding="utf-8"))
+    config["model"].update(speaker_model=str(speaker.resolve()),
+                           change_locator=str(locator.resolve()), vad_model=str(vad.resolve()))
+    # ModelScope constructs its cluster backend from configuration.json.
+    # The lazy VAD and change locator keep absolute paths to the original weights.
+    with tempfile.TemporaryDirectory(prefix="camplus-") as temp_dir:
+        target = Path(temp_dir)
+        (target / "configuration.json").write_text(json.dumps(config), encoding="utf-8")
+        (target / "config.yaml").write_bytes((root / "config.yaml").read_bytes())
+        return pipeline(task, model=temp_dir, device=device)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Speaker diarization with FunASR cam++.")
     parser.add_argument("--audio", required=True, help="Input audio file path.")
     parser.add_argument("--out", default=None, help="Optional JSON output path for turns.")
     parser.add_argument("--device", default="cpu", help="cpu or cuda.")
     parser.add_argument("--model", default="iic/speech_campplus_speaker-diarization_common")
+    parser.add_argument("--local-models", nargs=4, metavar=("CLUSTER", "SPEAKER", "CHANGE", "VAD"))
     parser.add_argument(
         "--max-speakers",
         type=int,
@@ -238,7 +256,10 @@ def main() -> int:
         return emit_error(f"modelscope is not available in this Python environment: {exc}", 42)
 
     try:
-        diarization = pipeline(Tasks.speaker_diarization, model=args.model, device=args.device)
+        if args.local_models:
+            diarization = load_local_pipeline(pipeline, Tasks.speaker_diarization, args.local_models, args.device)
+        else:
+            diarization = pipeline(Tasks.speaker_diarization, model=args.model, device=args.device)
     except Exception as exc:
         return emit_error(f"Failed to load diarization model: {exc}", 42)
     progress = attach_progress(diarization)

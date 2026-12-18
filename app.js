@@ -204,6 +204,15 @@ const asrDenoiseMode = document.querySelector("#asrDenoiseMode");
 const asrDiarize = document.querySelector("#asrDiarize");
 const asrMaxSpeakers = document.querySelector("#asrMaxSpeakers");
 const asrDiarizationEngine = document.querySelector("#asrDiarizationEngine");
+const speakerModelName = document.querySelector("#speakerModelName");
+const speakerModelState = document.querySelector("#speakerModelState");
+const speakerModelStatus = document.querySelector("#speakerModelStatus");
+const refreshSpeakerModelsButton = document.querySelector("#refreshSpeakerModelsButton");
+const downloadSpeakerModelButton = document.querySelector("#downloadSpeakerModelButton");
+const speakerRuntimeName = document.querySelector("#speakerRuntimeName");
+const speakerRuntimeState = document.querySelector("#speakerRuntimeState");
+const speakerRuntimeStatus = document.querySelector("#speakerRuntimeStatus");
+const installSpeakerRuntimeButton = document.querySelector("#installSpeakerRuntimeButton");
 const asrHfToken = document.querySelector("#asrHfToken");
 const asrHfTokenOption = document.querySelector("#asrHfTokenOption");
 const asrDiarizeDevice = document.querySelector("#asrDiarizeDevice");
@@ -409,6 +418,10 @@ let savedLocalLlmModelId = "";
 const COHERE_SUPPORTED_LANGUAGES = new Set(["auto", "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]);
 let latestCohereAsrStatus = null;
 let cohereAsrDownloadInProgress = false;
+let speakerModelStatuses = null;
+let speakerModelProbe = 0;
+let speakerModelBusy = false;
+let speakerRuntimeBusy = false;
 let savedCohereAsrModelId = "";
 let latestXxlEngineStatus = null;
 let xxlDownloadInProgress = false;
@@ -605,6 +618,7 @@ const startupSettingsReady = Promise.allSettled([startupModelSettings, startupAp
 loadRecentJobs();
 refreshAsrModels();
 refreshCohereAsrStatus();
+refreshSpeakerModels();
 refreshLocalLlmStatus();
 refreshDenoiseStatus();
 refreshCudaStatus();
@@ -974,6 +988,7 @@ function closeModelSettings() {
 }
 
 function setSettingsTab(tab) {
+  if (tab === "asr") refreshSpeakerModels();
   for (const button of settingsTabs) {
     button.classList.toggle("active", button.dataset.settingsTab === tab);
   }
@@ -2529,6 +2544,11 @@ for (const element of [
       updateAsrSelectionStatus();
     }
     if (element === asrLanguage) updateAsrEngineUi();
+    if (element === asrDiarizationEngine) {
+      forgetDownload(downloadSpeakerModelButton);
+      refreshSpeakerModels();
+    }
+    if (element === asrDiarizationEngine || element === asrDiarizeDevice) forgetDownload(installSpeakerRuntimeButton);
     saveAsrSettings();
     updateAudioStage();
     updateDenoiseUi();
@@ -2560,6 +2580,132 @@ function updateDiarizationEngineUi() {
   if (asrDiarizeDeviceOption) {
     asrDiarizeDeviceOption.classList.toggle("hidden", hidePyannoteOnly);
   }
+  renderSpeakerModelStatus();
+}
+
+function speakerSize(bytes) {
+  if (bytes >= 1e9) return (bytes / 1e9).toFixed(2) + " GB";
+  return bytes >= 1e6 ? (bytes / 1e6).toFixed(bytes < 10e6 ? 1 : 0) + " MB" : formatBytes(bytes || 0);
+}
+
+function selectedSpeakerRuntime() {
+  const engine = normalizeAsrDiarizationEngine(asrDiarizationEngine.value);
+  const diarizeDevice = normalizeAsrDiarizeDevice(asrDiarizeDevice.value);
+  return { engine, diarizeDevice, runtime: speakerModelStatuses?.[engine]?.runtimes?.[diarizeDevice] };
+}
+
+function renderSpeakerRuntimeStatus() {
+  const { engine, runtime } = selectedSpeakerRuntime();
+  const device = { cpu: "CPU", cuda: "CUDA", mps: "Apple GPU" }[runtime?.device];
+  speakerRuntimeName.textContent = device ? "分离环境 · " + device : "分离环境";
+  if (speakerRuntimeBusy) {
+    setState(speakerRuntimeState, "准备中", "");
+    restoreDownloadControls(installSpeakerRuntimeButton, false);
+    return;
+  }
+  const ready = runtime?.ready;
+  const failed = !runtime && (speakerModelStatuses?.[engine]?.runtimeError || speakerModelStatuses?.[engine]?.error);
+  const phase = failed ? "检查失败" : !runtime ? "检查中…" : ready ? "已就绪" :
+    runtime.partialBytes ? "未完成" : "待安装";
+  setState(speakerRuntimeState, phase, ready ? "ok" : failed ? "error" : "");
+  installSpeakerRuntimeButton.disabled = !runtime || ready;
+  installSpeakerRuntimeButton.textContent = ready ? "已安装" : runtime?.partialBytes ? "继续安装" : "安装环境";
+  const size = runtime?.totalBytes ? "PyTorch 组件约 " + speakerSize(runtime.totalBytes) +
+    (runtime.partialBytes ? "，已缓存 " + speakerSize(runtime.partialBytes) : "") + "。" : "";
+  setState(speakerRuntimeStatus, failed || (runtime && !ready ? size + "可提前安装，首次使用时也会自动补齐依赖。" : ""), failed ? "error" : "");
+  restoreDownloadControls(installSpeakerRuntimeButton, ready);
+}
+
+function installSpeakerRuntime() {
+  const { engine, diarizeDevice, runtime } = selectedSpeakerRuntime();
+  if (!runtime || runtime.ready) return false;
+  return startDownload({
+    buttons: [installSpeakerRuntimeButton], status: speakerRuntimeStatus,
+    title: (engine === "pyannote" ? "pyannote" : "CAM++") + " 分离环境",
+    url: "/api/speaker-runtime/install", picker: asrDiarizationEngine, modelId: engine,
+    payload: { engine, diarizeDevice }, formatSize: speakerSize,
+    setBusy(busy) {
+      speakerRuntimeBusy = busy;
+      renderSpeakerModelStatus();
+    },
+    refresh: refreshSpeakerModels
+  });
+}
+
+function renderSpeakerModelStatus() {
+  const engine = normalizeAsrDiarizationEngine(asrDiarizationEngine.value);
+  const info = speakerModelStatuses?.[engine];
+  const name = engine === "pyannote" ? "pyannote 3.1" : "CAM++";
+  speakerModelName.textContent = name + " 分离模型";
+  asrDiarizationEngine.disabled = speakerModelBusy || speakerRuntimeBusy;
+  asrDiarizeDevice.disabled = speakerRuntimeBusy;
+  refreshSpeakerModelsButton.disabled = speakerModelBusy || speakerRuntimeBusy;
+  renderSpeakerRuntimeStatus();
+  if (speakerModelBusy) {
+    setState(speakerModelState, "下载中", "");
+    restoreDownloadControls(downloadSpeakerModelButton, false);
+    return;
+  }
+  const ready = info?.ready === true;
+  const downloaded = (info?.bytes || 0) + (info?.partialBytes || 0);
+  const partial = !ready && downloaded > 0;
+  const size = info?.totalBytes ? " · " + speakerSize(info.totalBytes) : "";
+  const problem = info?.error;
+  const label = problem ? "检查失败" : !info ? "检查中…" : ready ? "已就绪" :
+    partial ? "未完成" : "未下载";
+  setState(speakerModelState, label + size, problem ? "error" : ready ? "ok" : "");
+  const details = partial ? "已缓存 " + speakerSize(downloaded) + "，" : "";
+  setState(speakerModelStatus, problem || (!info || ready ? "" : !info.missing.length ?
+    "模型文件已齐全，可修复本地缓存索引。" : details + "待下载 · " + info.missing.join("、")), problem ? "error" : "");
+  downloadSpeakerModelButton.textContent = ready ? "已下载" : partial ?
+    info.missing.length ? "继续下载" : "修复索引" : "下载模型";
+  downloadSpeakerModelButton.disabled = ready || !info || Boolean(problem);
+  restoreDownloadControls(downloadSpeakerModelButton, ready);
+}
+
+async function refreshSpeakerModels() {
+  const probe = ++speakerModelProbe;
+  try {
+    const response = await fetch("/api/speaker-models", { signal: AbortSignal.timeout(15000) });
+    const result = await response.json();
+    if (!response.ok || !result.models) throw new Error("Missing model status");
+    if (probe !== speakerModelProbe) return;
+    speakerModelStatuses = result.models;
+  } catch {
+    if (probe !== speakerModelProbe) return;
+    const problem = { error: "无法检查分离模型，请点击刷新重试。" };
+    speakerModelStatuses = { pyannote: problem, funasr: problem };
+  }
+  renderSpeakerModelStatus();
+}
+
+function speakerModelPayload(engine) {
+  if (engine === "funasr") return { engine };
+  const hfToken = asrHfToken.value.trim();
+  if (hfToken) return { engine, hfToken };
+  if (hasSavedCredential("pyannote")) return { engine, useSavedHfToken: true };
+  if (speakerModelStatuses?.pyannote?.needsToken) {
+    asrHfToken.focus();
+    throw new Error("请先填写 HF Token 并接受下方两个模型的使用条款。");
+  }
+  return { engine };
+}
+
+async function downloadSpeakerModel() {
+  const engine = normalizeAsrDiarizationEngine(asrDiarizationEngine.value);
+  if (engine === "pyannote") await startupAppSettings;
+  if (engine !== asrDiarizationEngine.value || speakerModelStatuses?.[engine]?.ready) return false;
+  return startDownload({
+    buttons: [downloadSpeakerModelButton], status: speakerModelStatus,
+    title: (engine === "pyannote" ? "pyannote" : "CAM++") + " 分离模型",
+    url: "/api/speaker-models/download", picker: asrDiarizationEngine, modelId: engine,
+    makePayload: () => speakerModelPayload(engine), formatSize: speakerSize,
+    setBusy(busy) {
+      speakerModelBusy = busy;
+      renderSpeakerModelStatus();
+    },
+    refresh: refreshSpeakerModels
+  });
 }
 
 function updateAsrEngineUi() {
@@ -2613,6 +2759,9 @@ cohereAsrModel?.addEventListener("change", () => {
 });
 refreshCohereAsrButton.addEventListener("click", refreshCohereAsrStatus);
 bindDownload(downloadCohereAsrButton, "cohereStopButton", downloadCohereAsr);
+bindDownload(downloadSpeakerModelButton, "speakerModelStopButton", downloadSpeakerModel);
+bindDownload(installSpeakerRuntimeButton, "speakerRuntimeStopButton", installSpeakerRuntime);
+refreshSpeakerModelsButton.addEventListener("click", () => refreshSpeakerModels());
 deleteCohereAsrButton?.addEventListener("click", deleteCohereAsr);
 
 asrDevice.addEventListener("change", async () => {
@@ -3411,6 +3560,7 @@ async function transcribeAudio(options = {}) {
     }
 
     currentStage = "transcribed";
+    refreshSpeakerModels();
     currentTranscriptFile = result.transcriptFile;
     editedCorrectedTranscriptFile = null;
     clearTranslationAndExportState();
@@ -5383,13 +5533,16 @@ function renderDownload(item, dock = true) {
   const title = phase === "check" ? "校验中" : phase === "install" ? "安装中" :
     phase === "failed" ? "下载失败" : phase === "paused" ? "已暂停" : phase === "stopped" ? "已停止" :
     pending ? item.request === "pause" ? "正在暂停" : "正在停止" : "下载中";
+  const size = item.formatSize || cudaSize;
   const amount = totalBytes && Number.isFinite(bytes)
-    ? cudaSize(bytes) + " / " + cudaSize(totalBytes) : bytes ? cudaSize(bytes) : "";
-  const info = [label || item.title, amount, !ended && speed > 0 ? cudaSize(speed) + "/s" : "",
+    ? size(bytes) + " / " + size(totalBytes) : bytes ? size(bytes) : "";
+  const info = [label || item.title, amount, !ended && speed > 0 ? size(speed) + "/s" : "",
     retries ? "自动续传 " + retries + " 次" : ""].filter(Boolean).join(" · ");
   const note = phase === "failed" ? detail : ended ? "已保留进度，可继续下载" : detail;
   const summary = ended ? [info, note].join(" · ") : locked || !amount ? detail || item.title : info;
   const state = title + (totalBytes && !locked ? " " + pct + "%" : "");
+  if (item.status === speakerRuntimeStatus) setState(speakerRuntimeState, title, phase === "failed" ? "error" : "");
+  if (item.status === speakerModelStatus) setState(speakerModelState, title, phase === "failed" ? "error" : "");
   for (const button of item.buttons) {
     button.disabled = pending || locked;
     button.textContent = (locked ? title : action) + (button === installFfmpegButton ? " FFmpeg" : "");
@@ -5453,10 +5606,12 @@ function startDownload(config) {
 async function runDownload(item, controller) {
   let done = false;
   try {
+    // Re-read any temporary HF token on retry instead of storing it in the dock.
+    const payload = item.makePayload ? item.makePayload() : item.payload;
     const response = await fetch(item.url, {
       method: "POST", signal: controller.signal,
       headers: getTaskHeaders({ "Content-Type": "application/json", ...item.headers }),
-      body: item.payload && JSON.stringify(item.payload)
+      body: payload && JSON.stringify(payload)
     });
     const result = await response.json();
     item.settled = true;
