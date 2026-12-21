@@ -18,7 +18,7 @@
 const { childEnvironment } = require("./electron/privacy");
 const childProcess = require("node:child_process");
 const fs = require("node:fs");
-const { downloadVerifiedFile, renameWithRetry } = require("./electron/resumable-download");
+const { downloadVerifiedFile, renameWithRetry, formatDownloadSize } = require("./electron/resumable-download");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -266,10 +266,6 @@ function runtimeDownloadUrls(asset) {
   return GITHUB_MIRROR_PREFIXES.map((prefix) => `${prefix}${url}`);
 }
 
-function formatGb(bytes) {
-  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
-}
-
 function extractTarGz(archive, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   const result = childProcess.spawnSync("tar", ["-xzf", archive, "-C", destDir], { encoding: "utf8" });
@@ -326,7 +322,7 @@ async function installCrispAsrRuntime({
     }
     const target = runtimeVariantDir(dataDir, spec.variant);
     const archive = path.join(runtimeBaseDir(dataDir), spec.file);
-    log?.(`下载 CrispASR 推理引擎 ${CRISPASR_VERSION}（${spec.variant}，${formatGb(spec.bytes)}）……`);
+    log?.(`下载 CrispASR 推理引擎 ${CRISPASR_VERSION}（${spec.variant}，${formatDownloadSize(spec.bytes)}）……`);
     await download({
       urls: runtimeDownloadUrls(spec),
       destPath: archive,
@@ -379,7 +375,7 @@ async function downloadCrispAsrModel({ dataDir, modelId, onProgress, isCancelled
   if (isModelFileComplete(destPath, model)) {
     return destPath;
   }
-  log?.(`下载语音模型 ${model.label}（${formatGb(model.bytes)}）……`);
+  log?.(`下载语音模型 ${model.label}（${formatDownloadSize(model.bytes)}）……`);
   return download({
     urls: modelDownloadUrls(model),
     destPath,
@@ -453,7 +449,7 @@ function chooseBestVulkanDevice(devices) {
   return vulkanDevices.find((d) => d.uma === false) || vulkanDevices[0];
 }
 
-function probeCrispAsrDevices(binaryPath, { spawnSync = childProcess.spawnSync } = {}) {
+function probeCrispAsrDevices(binaryPath, { spawnSync = childProcess.spawnSync, refresh = false } = {}) {
   if (!binaryPath || !fs.existsSync(binaryPath)) {
     return [];
   }
@@ -462,6 +458,7 @@ function probeCrispAsrDevices(binaryPath, { spawnSync = childProcess.spawnSync }
     const stat = fs.statSync(binaryPath);
     cacheKey = `${binaryPath}:${stat.size}:${stat.mtimeMs}`;
   } catch {}
+  if (refresh) diagnosticsCache.delete(cacheKey);
   if (diagnosticsCache.has(cacheKey)) {
     return diagnosticsCache.get(cacheKey);
   }
@@ -1783,6 +1780,7 @@ async function runCrispAsrTranscribe({
 
   const normalizedLang = normalizeCohereLanguage(language);
   const requestedDevice = String(device || "auto").trim().toLowerCase();
+  const gpuOnly = requestedDevice === "gpu";
   const workDir = createAsciiWorkDir("crispasr-run-");
 
   try {
@@ -1827,29 +1825,24 @@ async function runCrispAsrTranscribe({
 
     const attempts = [];
     if (platform === "win32") {
-      const devices = binaries.vulkan ? probeCrispAsrDevices(binaries.vulkan) : [];
+      const devices = binaries.vulkan && requestedDevice !== "cpu" ? probeCrispAsrDevices(binaries.vulkan) : [];
       const bestVulkan = chooseBestVulkanDevice(devices);
       if (requestedDevice !== "cpu" && binaries.vulkan && bestVulkan) {
         attempts.push({
           label: `Vulkan GPU #${bestVulkan.index} (${bestVulkan.name})`,
           backend: "vulkan",
           binary: binaries.vulkan,
-          args: ["-dev", String(bestVulkan.index), ...baseArgs]
+          args: ["-dev", String(bestVulkan.index), ...(gpuOnly ? ["--gpu-backend", "vulkan"] : []), ...baseArgs]
         });
       }
-      if (binaries.cpu) {
+      // A partially installed runtime may only have the Vulkan build. It
+      // also supports -ng, so CPU and Auto can still use the CPU path.
+      if (!gpuOnly) {
         attempts.push({
           label: `CPU (${defaultCpuThreads()} 线程)`,
           backend: "cpu",
-          binary: binaries.cpu,
-          args: ["-t", String(defaultCpuThreads()), ...baseArgs]
-        });
-      } else if (attempts.length === 0 && binaries.vulkan) {
-        attempts.push({
-          label: "Vulkan 默认设备",
-          backend: "vulkan",
-          binary: binaries.vulkan,
-          args: baseArgs
+          binary: binaries.cpu || binaries.vulkan,
+          args: [...(binaries.cpu ? [] : ["-ng"]), "-t", String(defaultCpuThreads()), ...baseArgs]
         });
       }
     } else if (platform === "darwin") {
@@ -1867,11 +1860,11 @@ async function runCrispAsrTranscribe({
           label: "Apple Metal GPU",
           backend: "metal",
           binary: bin,
-          args: baseArgs
+          args: gpuOnly ? ["--gpu-backend", "metal", ...baseArgs] : baseArgs
         });
-        attempts.push(cpuAttempt);
+        if (!gpuOnly) attempts.push(cpuAttempt);
       }
-    } else {
+    } else if (!gpuOnly) {
       attempts.push({
         label: "CPU",
         backend: "cpu",
@@ -1880,6 +1873,9 @@ async function runCrispAsrTranscribe({
       });
     }
 
+    if (!attempts.length) {
+      throw new Error("未检测到可用的 GPU，请刷新设备或改用自动、CPU。");
+    }
     let usedAttempt = null;
     let lastError = null;
     let warning = "";
@@ -1914,6 +1910,9 @@ async function runCrispAsrTranscribe({
     }
 
     if (!usedAttempt) {
+      if (gpuOnly) {
+        throw new Error(`Cohere GPU 识别失败，请检查显卡驱动或改用自动、CPU。\n${lastError.message}`, { cause: lastError });
+      }
       throw lastError || new Error("Cohere CrispASR 执行失败。");
     }
 

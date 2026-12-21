@@ -506,6 +506,15 @@
                       <span>重试异常片段（实验）</span>
                     </label>
                     <small id="cohereRetryHint" class="setting-inline-hint cohere-asr-field hidden">遇到文字过少或重复的片段，分段重试一次。开启后会增加耗时。</small>
+                    <label class="cohere-asr-field hidden" id="cohereDeviceField">
+                      <span>运行设备</span>
+                      <select id="cohereDevice" aria-describedby="cohereDeviceStatus">
+                        <option value="auto">自动（优先 GPU）</option>
+                        <option value="gpu" disabled>GPU（检测中）</option>
+                        <option value="cpu">CPU</option>
+                      </select>
+                    </label>
+                    <small id="cohereDeviceStatus" class="setting-inline-hint cohere-asr-field hidden" role="status"></small>
                     <label id="asrDeviceField">
                       <span>运行设备</span>
                       <select id="asrDevice">

@@ -9,7 +9,7 @@ const { childEnvironment } = require("./electron/privacy");
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const { sha256File, downloadVerifiedFile, renameWithRetry } = require("./electron/resumable-download");
+const { sha256File, downloadVerifiedFile, renameWithRetry, formatDownloadSize } = require("./electron/resumable-download");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
@@ -244,7 +244,7 @@ function extractTarGz(archive, destDir) {
 }
 
 // Downloads, verifies and unpacks the llama.cpp build for this platform.
-// `extractZip` is server.js's PowerShell Expand-Archive helper (Windows).
+// `extractZip` is the asynchronous Windows ZIP extractor in server.js.
 async function installLlamaCppRuntime({ dataDir, onProgress, isCancelled, log, extractZip, download = downloadVerifiedFile }) {
   const asset = getLlamaCppAsset();
   if (!asset) {
@@ -256,7 +256,7 @@ async function installLlamaCppRuntime({ dataDir, onProgress, isCancelled, log, e
   }
   const target = runtimeDir(dataDir);
   const archive = path.join(path.dirname(target), asset.file);
-  log?.(`下载推理引擎 llama.cpp ${LLAMA_CPP_BUILD}（${formatGb(asset.bytes)}）……`);
+  log?.(`下载推理引擎 llama.cpp ${LLAMA_CPP_BUILD}（${formatDownloadSize(asset.bytes)}）……`);
   await download({ urls: runtimeDownloadUrls(asset), destPath: archive, bytes: asset.bytes, sha256: asset.sha256, onProgress, isCancelled, log });
   const staging = `${target}.extracting`;
   fs.rmSync(staging, { recursive: true, force: true });
@@ -287,7 +287,7 @@ async function downloadLocalLlmModel({ dataDir, modelId, onProgress, isCancelled
   if (isModelFileComplete(destPath, model)) {
     return destPath;
   }
-  log?.(`下载本地模型 ${model.label}（${formatGb(model.bytes)}）……`);
+  log?.(`下载本地模型 ${model.label}（${formatDownloadSize(model.bytes)}）……`);
   return download({ urls: modelDownloadUrls(model), destPath, bytes: model.bytes, sha256: model.sha256, onProgress, isCancelled, log });
 }
 

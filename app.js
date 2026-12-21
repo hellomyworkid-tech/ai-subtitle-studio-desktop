@@ -193,6 +193,8 @@ const xxlEngineAction = document.querySelector("#xxlEngineAction");
 const downloadCohereAsrButton = document.querySelector("#downloadCohereAsrButton");
 const deleteCohereAsrButton = document.querySelector("#deleteCohereAsrButton");
 const cohereAsrStatus = document.querySelector("#cohereAsrStatus");
+const cohereDevice = document.querySelector("#cohereDevice");
+const cohereDeviceStatus = document.querySelector("#cohereDeviceStatus");
 const asrDevice = document.querySelector("#asrDevice");
 const asrComputeType = document.querySelector("#asrComputeType");
 const asrVadFilter = document.querySelector("#asrVadFilter");
@@ -2296,6 +2298,12 @@ async function runBatchRecognize({ restart = false } = {}) {
       }
     }
   }
+  const gpuProblem = usingCohere && cohereGpuProblem();
+  if (gpuProblem) {
+    taskStatus.textContent = "无法批量识别";
+    taskDetail.textContent = gpuProblem;
+    return;
+  }
   // Whisper 引擎强绑定 XXL：批量前一次性引导下载，避免每个文件都 409。
   if (!usingFunAsr && !usingCohere) {
     const xxlStatus = await refreshXxlEngineStatus();
@@ -2721,10 +2729,9 @@ function updateAsrEngineUi() {
   asrChineseEngineHint.textContent = selected === engine ? ""
     : (selected === "funasr" ? "FunASR 仅支持中文" : "Cohere 不支持所选语言") + "，本次将使用 Whisper 识别。";
   funAsrAutoHint.hidden = asrLanguage.value !== "auto";
-  asrDeviceField.classList.toggle("hidden", engine === "funasr");
-  // Cohere selects Vulkan or Metal automatically and can be forced to CPU.
+  asrDeviceField.classList.toggle("hidden", engine !== "whisper");
   const cudaOption = asrDevice.querySelector('option[value="cuda"]');
-  cudaOption.hidden = cudaOption.disabled = engine === "cohere" || latestCudaStatus?.supported === false;
+  cudaOption.hidden = cudaOption.disabled = latestCudaStatus?.supported === false;
   if (cudaOption.disabled && asrDevice.value === "cuda") asrDevice.value = "auto";
   if (engine === "cohere") renderCohereAsrStatus();
   updateDenoiseUi();
@@ -2751,6 +2758,10 @@ asrChineseEngine.addEventListener("change", async () => {
 });
 
 cohereRetryWindows?.addEventListener("change", saveAsrSettings);
+cohereDevice.addEventListener("change", () => {
+  renderCohereDevice();
+  saveAsrSettings();
+});
 cohereAsrModel?.addEventListener("change", () => {
   forgetDownload(downloadCohereAsrButton);
   savedCohereAsrModelId = cohereAsrModel.value;
@@ -3462,6 +3473,12 @@ async function transcribeAudio(options = {}) {
     return;
   }
 
+  const gpuProblem = usingCohere && cohereGpuProblem();
+  if (gpuProblem) {
+    taskStatus.textContent = text.transcribeFailed;
+    taskDetail.textContent = gpuProblem;
+    return;
+  }
   if (!usingFunAsr && !usingCohere && !(await validateDenoiseSelection())) {
     taskStatus.textContent = text.transcribeFailed;
     return;
@@ -5850,6 +5867,7 @@ function usesWhisper() {
 // not gate a FunASR/Cohere run. Only use a local model for fallback.
 function recognitionSettings() {
   const settings = { ...getAsrSettings(), targetLanguage: targetLanguage.value || "zh-CN" };
+  if (isCohereAsrSelectedAndSupported()) settings.device = settings.cohereDevice;
   if (settings.diarize && settings.diarizationEngine === "pyannote" && !settings.hfToken && hasSavedCredential("pyannote")) {
     settings.useSavedHfToken = true;
   }
@@ -5869,6 +5887,8 @@ function recognitionRequirement() {
     if (runtime && (!runtime.installed || !getCohereAsrModelInfo()?.downloaded)) {
       return { message: "请先下载 Cohere 识别所需的引擎和模型。", target: downloadCohereAsrButton };
     }
+    const gpuProblem = cohereGpuProblem();
+    if (gpuProblem) return { message: gpuProblem, target: cohereDevice };
     return null;
   }
   if (usesWhisper()) {
@@ -6133,7 +6153,12 @@ async function restoreJob(job) {
         cohereAsrModel.value = savedCohereAsrModelId;
       }
     }
-    asrDevice.value = normalizeAsrDevice(job.asrConfig.device);
+    const requested = job.asrConfig.requestedDevice || job.asrConfig.device;
+    if (isCohereAsrSelectedAndSupported()) {
+      cohereDevice.value = normalizeCohereDevice(requested);
+    } else {
+      asrDevice.value = normalizeAsrDevice(requested);
+    }
     asrComputeType.value = normalizeAsrComputeType(job.asrConfig.computeType);
     asrVadFilter.value = normalizeAsrVadFilter(job.asrConfig.vadFilter);
     asrVadThreshold.value = String(normalizeAsrVadThreshold(job.asrConfig.vadThreshold));
@@ -6357,6 +6382,7 @@ function applyAsrSettings(saved = {}) {
   savedCohereAsrModelId = normalizeCohereAsrModel(saved.cohereModel);
   if (latestCohereAsrStatus) renderCohereAsrOptions({ preferLocal: true });
   asrDevice.value = normalizeAsrDevice(saved.device);
+  cohereDevice.value = normalizeCohereDevice(saved.cohereDevice ?? saved.device);
   asrComputeType.value = normalizeAsrComputeType(saved.computeType);
   asrVadFilter.value = normalizeAsrVadFilter(saved.vadFilter);
   asrVadThreshold.value = String(normalizeAsrVadThreshold(saved.vadThreshold));
@@ -6396,6 +6422,7 @@ function getAsrSettings() {
     chineseEngine: normalizeAsrChineseEngine(asrChineseEngine && asrChineseEngine.value),
     cohereModel: getSelectedCohereAsrModelId(),
     cohereRetryWindows: cohereRetryWindows?.checked === true,
+    cohereDevice: normalizeCohereDevice(cohereDevice.value),
     device: normalizeAsrDevice(asrDevice.value),
     computeType: normalizeAsrComputeType(asrComputeType.value),
     vadFilter: normalizeAsrVadFilter(asrVadFilter.value),
@@ -6457,6 +6484,10 @@ function normalizeAsrChineseEngine(value) {
 function normalizeCohereAsrModel(value) {
   const allowed = new Set(["cohere-2-q5_k", "cohere-2-q4_k", "cohere-2-nano-q8_0"]);
   return allowed.has(value) ? value : "";
+}
+
+function normalizeCohereDevice(value) {
+  return ["gpu", "cpu"].includes(value) ? value : "auto";
 }
 
 function normalizeAsrDevice(value) {
@@ -6998,9 +7029,8 @@ function applyCudaSupportUi(supported) {
     if (!option) {
       continue;
     }
-    const unavailable = !supported || (select === asrDevice && isCohereAsrSelectedAndSupported());
-    option.hidden = option.disabled = unavailable;
-    if (unavailable && select.value === "cuda") {
+    option.hidden = option.disabled = !supported;
+    if (!supported && select.value === "cuda") {
       select.value = "auto";
       select.dispatchEvent(new Event("change"));
     }
@@ -7433,7 +7463,48 @@ function renderCohereAsrOptions({ preferLocal = false } = {}) {
   savedCohereAsrModelId = cohereAsrModel.value;
 }
 
+function cohereGpu() {
+  const runtime = latestCohereAsrStatus?.runtime;
+  if (!runtime?.installed || runtime.supported === false) return null;
+  return runtime.devices?.find(device => device.backend === "vulkan"
+    ? runtime.preferredBackend === "vulkan:" + device.index
+    : device.backend === "metal" && runtime.preferredBackend === "metal") || null;
+}
+
+function cohereGpuProblem() {
+  return cohereDevice.value === "gpu" && latestCohereAsrStatus?.runtime?.installed && !cohereGpu()
+    ? "未检测到可用的 GPU，请刷新设备或改用自动、CPU。" : "";
+}
+
+function renderCohereDevice() {
+  const runtime = latestCohereAsrStatus?.runtime;
+  const gpu = cohereGpu();
+  const option = cohereDevice.querySelector('option[value="gpu"]');
+  option.disabled = !gpu;
+  option.title = cohereDeviceStatus.title = gpu?.name || "";
+  if (gpu) {
+    const backend = gpu.backend === "metal" ? "Metal" : "Vulkan";
+    const name = gpu.name.replace(/^NVIDIA (?:GeForce )?/i, "")
+      .replace(/\s+\((?:NVIDIA|Intel Corporation|AMD)\)$/i, "")
+      .replace(/\s+(?:Laptop GPU|Metal GPU)$/i, "").replace(/\((R|TM)\)/gi, "");
+    const label = name ? backend + " · " + name : backend;
+    option.textContent = "GPU（" + label + "）";
+    if (cohereDevice.value !== "cpu") {
+      const detail = cohereDevice.value === "gpu" ? "仅使用 GPU，失败时停止" : label + "，失败时自动切换到 CPU";
+      return setState(cohereDeviceStatus, "GPU 加速已就绪 · " + detail, "ok");
+    }
+  } else {
+    option.textContent = !runtime ? "GPU（检测中）" : "GPU（不可用）";
+  }
+  if (cohereDevice.value === "cpu") return setState(cohereDeviceStatus, "已选择 CPU，关闭 GPU 加速。");
+  if (!runtime) return setState(cohereDeviceStatus, "正在检测 GPU…");
+  if (!runtime.installed) return setState(cohereDeviceStatus, "安装 CrispASR 引擎后可检测 GPU。");
+  const problem = cohereGpuProblem();
+  setState(cohereDeviceStatus, problem || "未检测到可用的 GPU，将使用 CPU。", problem ? "error" : "");
+}
+
 function renderCohereAsrStatus() {
+  renderCohereDevice();
   updateStudioChromeSummaries();
   const model = getCohereAsrModelInfo();
   const runtime = latestCohereAsrStatus?.runtime;
@@ -7488,6 +7559,9 @@ async function refreshCohereAsrStatus() {
   } catch (error) {
     if (cohereAsrStatus) {
       cohereAsrStatus.textContent = formatFetchError(error);
+      latestCohereAsrStatus = null;
+      renderCohereDevice();
+      setState(cohereDeviceStatus, "GPU 检测失败，请刷新重试。", "error");
     }
     return null;
   }

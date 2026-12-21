@@ -2608,7 +2608,9 @@ a.result-item:hover {
   font-size: 12px;
 }
 
-#speakerModelState.ok, #speakerRuntimeState.ok { color: var(--st-success); }
+#cohereDeviceField { grid-column: 1 / -1; }
+#cohereDeviceStatus.ok, #speakerModelState.ok, #speakerRuntimeState.ok { color: var(--st-success); }
+#cohereDeviceStatus.error,
 #speakerModelState.error, #speakerModelStatus.error,
 #speakerRuntimeState.error, #speakerRuntimeStatus.error { color: var(--st-danger); }
 

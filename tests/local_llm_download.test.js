@@ -138,6 +138,23 @@ test("renameWithRetry recovers from transient Windows Defender EPERM/EBUSY locks
   assert.equal(attempts, 3);
 });
 
+test("the server log callback reports the model size before the first download", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-llm-log-"));
+  try {
+    const logs = [];
+    const result = await localLlm.downloadLocalLlmModel({
+      dataDir, modelId: "hy-mt2-7b", log: line => logs.push(line),
+      download: async ({ bytes }) => {
+        assert.match(logs[0], /Hy-MT2 7B.*4\.62 GB/);
+        return bytes;
+      }
+    });
+    assert.equal(result, localLlm.getLocalLlmModel("hy-mt2-7b").bytes);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("installLlamaCppRuntime awaits an async Windows zip extractor", async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-llm-async-zip-"));
   const savedEnv = process.env.LLAMA_SERVER_PATH;
@@ -148,9 +165,12 @@ test("installLlamaCppRuntime awaits an async Windows zip extractor", async () =>
     if (!asset || !asset.file.endsWith(".zip")) {
       return;
     }
+    const logs = [];
     const binary = await localLlm.installLlamaCppRuntime({
       dataDir,
+      log: line => logs.push(line),
       download: async ({ destPath }) => {
+        assert.match(logs[0], /llama\.cpp.*\d+ MB/);
         fs.mkdirSync(path.dirname(destPath), { recursive: true });
         fs.writeFileSync(destPath, "fake-zip");
         return destPath;

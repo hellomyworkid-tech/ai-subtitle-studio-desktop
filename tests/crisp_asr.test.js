@@ -328,6 +328,53 @@ test("runtimeStatus on darwin does not synchronously run --diagnostics (avoids 2
   }
 });
 
+test("Windows explicit GPU uses the preferred adapter and never silently retries on CPU", async () => {
+  const dir = makeTempDir("crisp-win-gpu-");
+  try {
+    const binDir = path.join(dir, "bin", "crispasr", crispAsr.CRISPASR_VERSION);
+    for (const variant of ["vulkan", "cpu"]) {
+      fs.mkdirSync(path.join(binDir, variant), { recursive: true });
+      fs.writeFileSync(path.join(binDir, variant, "crispasr.exe"), "");
+    }
+    const vk = path.join(binDir, "vulkan", "crispasr.exe");
+    const model = crispAsr.getCrispAsrModel("cohere-2-q5_k");
+    const file = crispAsr.modelFilePath(dir, model);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "");
+    fs.truncateSync(file, model.bytes);
+    const audioPath = path.join(dir, "sample.wav");
+    writeSyntheticWav(audioPath, [{ durationS: 1, amplitude: 0.2 }]);
+    const probe = stdout => crispAsr.probeCrispAsrDevices(vk, { refresh: true, spawnSync: () => ({ stdout }) });
+    probe("ggml_vulkan: 0 = Integrated | uma: 1\nggml_vulkan: 1 = Discrete | uma: 0");
+    const calls = [];
+    const run = device => crispAsr.runCrispAsrTranscribe({
+      dataDir: dir, audioPath, device, modelId: model.id, platform: "win32",
+      transcriptPath: path.join(dir, "out.srt"), transcriptJsonPath: path.join(dir, "out.json"),
+      spawn(binary, args) {
+        calls.push({ binary, args });
+        throw new Error("injected failure");
+      }
+    });
+    await assert.rejects(run("gpu"), /GPU 识别失败/);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].binary, vk);
+    assert.deepEqual(calls[0].args.slice(0, 4), ["-dev", "1", "--gpu-backend", "vulkan"]);
+    calls.length = 0;
+    await assert.rejects(run("auto"), /injected failure/);
+    assert.deepEqual(calls.map(call => path.basename(path.dirname(call.binary))), ["vulkan", "cpu"]);
+    probe("");
+    calls.length = 0;
+    await assert.rejects(run("gpu"), /未检测到可用的 GPU/);
+    assert.equal(calls.length, 0);
+    fs.unlinkSync(path.join(binDir, "cpu", "crispasr.exe"));
+    await assert.rejects(run("cpu"), /injected failure/);
+    assert.equal(calls[0].binary, vk);
+    assert.ok(calls[0].args.includes("-ng"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("runCrispAsrTranscribe on darwin: honors cpu with -ng, falls back from Metal to CPU, uses detached group, filters step-graph spam", async () => {
   const dir = makeTempDir("crisp-mac-run-");
   try {
@@ -424,6 +471,15 @@ test("runCrispAsrTranscribe on darwin: honors cpu with -ng, falls back from Meta
     assert.equal(fbHarness.calls[1].args.includes("-ng"), true);
     assert.equal(fbRes.backend, "cpu");
     assert.match(fbRes.warning || "", /回退/);
+
+    const forced = makeFakeSpawn({ failMetal: true });
+    await assert.rejects(crispAsr.runCrispAsrTranscribe({
+      dataDir: dir, audioPath: wavPath, modelId: model.id, device: "gpu",
+      transcriptPath: path.join(dir, "force.srt"), transcriptJsonPath: path.join(dir, "force.json"),
+      spawn: forced.spawn, platform: "darwin"
+    }), /GPU 识别失败/);
+    assert.equal(forced.calls.length, 1);
+    assert.ok(forced.calls[0].args.includes("metal"));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -17,9 +17,11 @@
 
 **开发版 0.1.0**　[源码许可](LICENSE) · [构建说明](#构建桌面应用) · [数据与隐私](PRIVACY.md) · [第三方声明](NOTICE.md)
 
-**[下载 Windows x64 安装包](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.3/AI-Subtitle-Studio-0.1.0-Speaker-Downloads-x64.exe)** · 0.1.0 Beta 3 · [更新说明与 SHA-256 校验文件](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.3)
+**[下载 Windows x64 安装包](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.4/AI-Subtitle-Studio-0.1.0-Cohere-GPU-x64.exe)** · 0.1.0 Beta 4 · [更新说明与 SHA-256 校验文件](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.4)
 
-安装包未签名。从 Beta 1 或 Beta 2 升级时，请先等正在安装的任务结束，退出程序（包括系统托盘），沿用原目录和安装范围[直接覆盖安装](#windows-覆盖升级)。**请勿先卸载旧版**。升级会保留模型、环境和设置。
+Beta 4 新增 Cohere 运行设备选择，修复了本地翻译模型无法开始下载及部分 Windows 环境下的引擎解压问题。
+
+安装包未签名。从 Beta 1、2 或 3 升级时，请先等正在安装的任务结束，退出程序（包括系统托盘），沿用原目录和安装范围[直接覆盖安装](#windows-覆盖升级)。**请勿先卸载旧版**。升级会保留模型、环境和设置。
 
 ## 字幕工作流
 
@@ -44,6 +46,8 @@ AI 字幕工坊把听写、校对、翻译和导出放在同一处。制作双�
 
 - **Whisper** 可先试 `small`。快速预览选 `tiny` 或 `base`，更看重准确率可试 `medium`、`large-v2` 或 `large-v3`。
 - 使用 **Cohere** 时，注重准确率可选 `Q5_K`，使用核显或显存有限可选 `Q4_K`，仅用 CPU 可选 `Nano Q8_0`。
+
+在「设置」→「语音识别」选择 Cohere 后，「运行设备」会显示本机检测到的首选显卡。Windows 通过 Vulkan 加速。选「自动」会优先使用 GPU，失败时切换到 CPU。手动选「GPU」时，加速失败会停止并提示原因。Cohere 和 Whisper 分别保存设备选择。
 
 ### 说话人分离
 

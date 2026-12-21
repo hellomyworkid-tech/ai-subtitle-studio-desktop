@@ -16,9 +16,11 @@
 
 **Development version 0.1.0**　Source is available under [GPL-3.0-only](LICENSE). See the [third-party notices](NOTICE.md) and [privacy guide](PRIVACY.md).
 
-**[Download the Windows x64 installer](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.3/AI-Subtitle-Studio-0.1.0-Speaker-Downloads-x64.exe)** · 0.1.0 Beta 3 · [Release notes and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.3)
+**[Download the Windows x64 installer](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.4/AI-Subtitle-Studio-0.1.0-Cohere-GPU-x64.exe)** · 0.1.0 Beta 4 · [Release notes and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.4)
 
-This installer is unsigned. Upgrading from Beta 1 or Beta 2 preserves models, runtimes and settings. The app automatically uses saved credentials on demand under the same Windows account.
+Beta 4 adds device selection for Cohere and fixes two issues that could prevent local translation models from downloading or their runtime from unpacking on Windows.
+
+This installer is unsigned. Upgrading from Beta 1, 2 or 3 preserves models, runtimes and settings. The app automatically uses saved credentials on demand under the same Windows account.
 
 Let any installation in progress finish, then quit the app, including the tray instance. Run the new installer with the same destination and user scope. **Do not uninstall the previous version first.** A standalone uninstall removes the installation folder, including `data`.
 
@@ -47,6 +49,8 @@ In **Settings → Speech recognition**, select an engine, then a model. All thre
 
 - **Whisper** — Start with `small`. Try `tiny` or `base` for a quick preview, or `medium`, `large-v2` or `large-v3` for higher accuracy.
 - **Cohere** — Choose `Q5_K` for accuracy, `Q4_K` for integrated graphics or limited VRAM, or `Nano Q8_0` for CPU-only use.
+
+Select Cohere under **Settings → Speech recognition** to see the preferred GPU detected on your computer. Windows uses Vulkan. **Auto** tries the GPU first and falls back to CPU on failure. **GPU** stops and reports an error if acceleration fails. The app saves separate device preferences for Cohere and Whisper.
 
 ### Speaker diarization
 

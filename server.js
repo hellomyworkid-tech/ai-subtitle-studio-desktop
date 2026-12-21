@@ -900,6 +900,9 @@ async function handleTranscribeLocked(req, res, payload, job) {
           });
         }
         const cohereDevice = resolveCrispAsrOverlapDevice(asrConfig);
+        if (asrConfig.requestedDevice === "gpu" && cohereDevice === "cpu") {
+          return sendJson(res, 409, { error: "未检测到可用的 GPU，请刷新设备或改用自动、CPU。" });
+        }
         await startOverlappedDiarization(cohereDevice);
         const details = await runCrispAsrAsr({
           job,
@@ -2083,7 +2086,10 @@ async function handleDeleteLocalLlm(req, res) {
 }
 
 function getCrispAsrStatus() {
-  const runtime = crispAsr.runtimeStatus(dataDir);
+  // Refresh the diagnostic cache when the user checks device availability.
+  const runtime = crispAsr.runtimeStatus(dataDir, {
+    probeDevices: binary => crispAsr.probeCrispAsrDevices(binary, { refresh: true })
+  });
   return {
     runtime,
     models: crispAsr.listCrispAsrModels(dataDir, { devices: runtime.devices }),
@@ -3269,6 +3275,8 @@ function sanitizeAppSettings(settings = {}) {
       maxSpeakers: normalizeMaxSpeakers(asr.maxSpeakers),
       chineseEngine: ["funasr", "cohere"].includes(asr.chineseEngine) ? asr.chineseEngine : "whisper",
       cohereModel: normalizeCohereModel(asr.cohereModel),
+      cohereDevice: ["auto", "gpu", "cpu"].includes(asr.cohereDevice)
+        ? asr.cohereDevice : asr.cohereDevice == null && asr.device === "cpu" ? "cpu" : "auto",
       cohereRetryWindows: asr.cohereRetryWindows === true,
       diarizationEngine: asr.diarizationEngine === "pyannote" ? "pyannote" : "funasr",
       diarizeDevice: ["auto", "cpu", "cuda"].includes(asr.diarizeDevice) ? asr.diarizeDevice : "auto",
@@ -6123,7 +6131,9 @@ function normalizeAsrConfig(config = {}) {
   const requestedLanguage = typeof config.language === "string" ? config.language.trim() : "";
   const envLanguage = process.env.ASR_LANGUAGE || "auto";
   const language = allowedLanguages.has(requestedLanguage) ? requestedLanguage : envLanguage;
-  const runtime = normalizeAsrRuntime(config);
+  const chineseEngine = normalizeChineseEngine(config.chineseEngine);
+  const cohere = chineseEngine === "cohere" && crispAsr.isCohereLanguageSupported(language);
+  const runtime = normalizeAsrRuntime(config, { cohere });
 
   return {
     model,
@@ -6141,7 +6151,7 @@ function normalizeAsrConfig(config = {}) {
     // Which ASR engine to use. Default "whisper" keeps the existing pipeline
     // untouched (zero regression). "funasr" routes zh audio to Paraformer.
     // "cohere" routes Cohere's 14 supported languages to CrispASR (GGUF).
-    chineseEngine: normalizeChineseEngine(config.chineseEngine),
+    chineseEngine,
     cohereModel: normalizeCohereModel(config.cohereModel),
     cohereRetryWindows: config.cohereRetryWindows === true,
     // Translation target — lets the FunASR (zh) engine size cues to the target
@@ -6239,8 +6249,8 @@ function normalizeDenoiseMode(value) {
   return value === "mdx-net" ? "mdx-net" : "off";
 }
 
-function normalizeAsrRuntime(config = {}) {
-  const allowedDevices = new Set(["auto", "cpu", "cuda"]);
+function normalizeAsrRuntime(config = {}, { cohere = false } = {}) {
+  const allowedDevices = new Set(["auto", "cpu", cohere ? "gpu" : "cuda"]);
   const allowedComputeTypes = new Set(["auto", "int8", "float16", "float32"]);
   const requestedDevice = typeof config.device === "string" ? config.device.trim() : "";
   const requestedComputeType = typeof config.computeType === "string" ? config.computeType.trim() : "";
@@ -6253,9 +6263,8 @@ function normalizeAsrRuntime(config = {}) {
       : "auto";
 
   return {
-    device: configuredDevice === "auto" ? getPreferredAsrDevice() : configuredDevice,
-    // The user's choice before resolution ("auto" | "cpu" | "cuda"): the XXL
-    // engine resolves "auto" differently (resolveXxlDevice).
+    // CrispASR resolves its own Vulkan/Metal device independently of CUDA.
+    device: !cohere && configuredDevice === "auto" ? getPreferredAsrDevice() : configuredDevice,
     requestedDevice: configuredDevice,
     computeType: allowedComputeTypes.has(requestedComputeType) ? requestedComputeType : envComputeType
   };
@@ -7091,43 +7100,23 @@ function downloadFileWithRedirects(url, destPath, options = {}) {
   });
 }
 
-// Extracts a .zip using PowerShell's built-in Expand-Archive (present on all
-// Windows 10+; no external dependency, which is the whole point of this path).
-function extractZipWithPowerShell(zipPath, destDir) {
-  fs.mkdirSync(destDir, { recursive: true });
-  const result = childProcess.spawnSync(
-    "powershell",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`
-    ],
-    { windowsHide: true, encoding: "utf8", timeout: 10 * 60 * 1000 }
-  );
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status !== 0) {
-    throw new Error(`Expand-Archive failed: ${String(result.stderr || "").trim() || `exit ${result.status}`}`);
-  }
-}
-
-// Non-blocking variant of extractZipWithPowerShell: extracting the 37 MB
-// Windows Vulkan llama.cpp archive takes several seconds and would otherwise
-// freeze the event loop past the UI's 4-second status-poll stall threshold.
+// All callers provide a clean staging directory. Use .NET directly because
+// inherited PSModulePath entries can break Expand-Archive in Windows PowerShell.
+// Keep paths out of the command and extraction off the server's event loop.
 function extractZipWithPowerShellAsync(zipPath, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   return new Promise((resolve, reject) => {
     const child = childProcess.spawn(
-      "powershell",
+      path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
       [
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
+          "Add-Type -AssemblyName System.IO.Compression.FileSystem; " +
+          "[System.IO.Compression.ZipFile]::ExtractToDirectory($env:STUDIO_ZIP, $env:STUDIO_DEST)"
       ],
-      { windowsHide: true }
+      { windowsHide: true, env: { ...childEnvironment(), STUDIO_ZIP: path.resolve(zipPath), STUDIO_DEST: path.resolve(destDir) } }
     );
     let stderr = "";
     let settled = false;
@@ -7137,7 +7126,7 @@ function extractZipWithPowerShellAsync(zipPath, destDir) {
       }
       settled = true;
       killProcessTree(child);
-      reject(new Error("Expand-Archive timed out."));
+      reject(new Error("解压安装包超时。"));
     }, 10 * 60 * 1000);
     child.stderr?.on("data", (chunk) => {
       stderr = appendOutputTail(stderr, chunk.toString());
@@ -7159,7 +7148,7 @@ function extractZipWithPowerShellAsync(zipPath, destDir) {
       if (code === 0) {
         resolve();
       } else {
-        reject(new Error(`Expand-Archive failed: ${String(stderr || "").trim() || `exit ${code}`}`));
+        reject(new Error(`解压安装包失败：${String(stderr || "").trim() || `exit ${code}`}`));
       }
     });
   });
@@ -21499,6 +21488,7 @@ module.exports = {
   downloadWithMirrorFallback,
   flattenExtractedEngineDir,
   extractXxlEngineArchive,
+  extractZipWithPowerShellAsync,
   isXxlEngineRequiredForAsr,
   isCudaRuntimeError,
   isCublasNotSupportedError,

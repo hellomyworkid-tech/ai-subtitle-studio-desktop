@@ -17,6 +17,22 @@ process.env.APP_DATA_DIR = APP_DATA_DIR;
 
 const server = require("../server.js");
 
+test("Windows unpacks ZIPs into literal paths without the Archive module", { skip: process.platform !== "win32" }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-zip-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dest = path.join(dir, "翻译 [test] 'engine'");
+  const zip = path.join(dir, "翻译 'test'.zip");
+  const tar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+  if (!fs.existsSync(tar)) return t.skip("Windows tar unavailable");
+  fs.writeFileSync(path.join(dir, "sample.txt"), "ready");
+  require("node:child_process").execFileSync(tar, ["-acf", "archive.zip", "sample.txt"], { cwd: dir, windowsHide: true });
+  fs.renameSync(path.join(dir, "archive.zip"), zip);
+  await server.extractZipWithPowerShellAsync(zip, dest);
+  assert.equal(fs.readFileSync(path.join(dest, "sample.txt"), "utf8"), "ready");
+  fs.writeFileSync(zip, "invalid");
+  await assert.rejects(server.extractZipWithPowerShellAsync(zip, path.join(dir, "invalid")), /解压安装包失败/);
+});
+
 function cue(id, start, end, sourceText) {
   return { id, start, end, sourceText, translatedText: "" };
 }

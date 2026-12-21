@@ -7,6 +7,10 @@ const https = require("node:https");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 
+function formatDownloadSize(bytes) {
+  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
+}
+
 async function sha256File(file) {
   const hash = crypto.createHash("sha256");
   for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
@@ -186,4 +190,4 @@ async function downloadVerifiedFile({ urls, destPath, bytes = 0, sha256, onProgr
   return destPath;
 }
 
-module.exports = { sha256File, renameWithRetry, downloadVerifiedFile };
+module.exports = { sha256File, renameWithRetry, downloadVerifiedFile, formatDownloadSize };

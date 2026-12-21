@@ -340,6 +340,55 @@ test("the page starts cleanly with Cohere ASR saved, binds buttons, and keeps th
   assert.equal(page.element("#downloadCohereAsrButton").disabled, true);
 });
 
+test("Cohere displays the preferred local GPU, keeps its own choice and handles device changes", async () => {
+  const status = cohereStatus();
+  status.runtime.preferredBackend = "vulkan:1";
+  status.runtime.devices = [
+    { backend: "vulkan", index: 0, name: "Intel(R) Arc(TM) Graphics (Intel Corporation)", uma: true },
+    { backend: "vulkan", index: 1, name: "NVIDIA GeForce RTX 4060 Laptop GPU (NVIDIA)", uma: false }
+  ];
+  const { page, sandbox } = startPage({
+    savedAsrSettings: { chineseEngine: "cohere", cohereDevice: "gpu", device: "cuda" },
+    responses: { "/api/crisp-asr/status": status }
+  });
+  await settle();
+  const device = page.element("#cohereDevice");
+  const option = device.querySelector('option[value="gpu"]');
+  const note = page.element("#cohereDeviceStatus");
+  const settings = () => vm.runInContext("recognitionSettings()", sandbox);
+  assert.equal(option.textContent, "GPU（Vulkan · RTX 4060）");
+  assert.equal(option.disabled, false);
+  assert.equal(note.classList.contains("ok"), true);
+  assert.equal(settings().device, "gpu");
+  assert.equal(page.element("#asrDeviceField").classList.contains("hidden"), true);
+  page.element("#asrChineseEngine").value = "whisper";
+  await page.listeners("#asrChineseEngine").change[0]();
+  assert.equal(settings().device, "cuda");
+  page.element("#asrChineseEngine").value = "cohere";
+  await page.listeners("#asrChineseEngine").change[0]();
+  assert.equal(settings().device, "gpu");
+  status.runtime.devices = [];
+  status.runtime.preferredBackend = "cpu";
+  await sandbox.refreshCohereAsrStatus();
+  assert.equal(option.disabled, true);
+  assert.equal(note.classList.contains("error"), true);
+  assert.equal(sandbox.recognitionRequirement().target, device);
+  device.value = "auto";
+  page.listeners("#cohereDevice").change[0]();
+  assert.match(note.textContent, /将使用 CPU/);
+  assert.equal(sandbox.recognitionRequirement(), null);
+  status.runtime.devices = [{ backend: "vulkan", index: 0, name: "AMD Radeon RX 7800 XT" }];
+  status.runtime.preferredBackend = "vulkan:0";
+  await sandbox.refreshCohereAsrStatus();
+  assert.match(note.textContent, /GPU 加速已就绪.*Radeon RX 7800 XT/);
+  assert.equal(option.disabled, false);
+  device.value = "cpu";
+  page.listeners("#cohereDevice").change[0]();
+  assert.equal(settings().device, "cpu");
+  assert.equal(note.classList.contains("ok"), false);
+  assert.match(note.textContent, /已选择 CPU/);
+});
+
 test("a launch with Cohere ASR and no downloaded model enables download and does not nag for Whisper", async () => {
   const savedAsr = { chineseEngine: "cohere", cohereModel: "cohere-2-q5_k", language: "ja" };
   const { page } = startPage({
@@ -353,6 +402,7 @@ test("a launch with Cohere ASR and no downloaded model enables download and does
   assert.equal(page.element("#downloadCohereAsrButton").textContent, "下载模型");
   assert.match(page.element("#cohereAsrModel").innerHTML, /Q5_K · 1\.5 GB · 推荐 · 未下载/);
   assert.match(page.element("#cohereAsrStatus").textContent, /一并安装 CrispASR/);
+  assert.match(page.element("#cohereDeviceStatus").textContent, /安装 CrispASR/);
 });
 
 test("the environment shortcut follows Settings, opens the runtime panel and refreshes both probes", async () => {

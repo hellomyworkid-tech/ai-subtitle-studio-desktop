@@ -35,6 +35,17 @@ test("normalizeAsrConfig and sanitizeAppSettings accept chineseEngine=cohere and
   assert.equal(sanitized.asr.cohereModel, "cohere-2-nano-q8_0");
 });
 
+test("Cohere GPU is independent of CUDA and older CPU settings are preserved", () => {
+  const cfg = { chineseEngine: "cohere", language: "en", device: "gpu" };
+  assert.equal(server.normalizeAsrConfig(cfg).requestedDevice, "gpu");
+  assert.notEqual(server.normalizeAsrConfig({ device: "gpu", chineseEngine: "whisper" }).requestedDevice, "gpu");
+  const asr = server.sanitizeAppSettings({ asr: { device: "cuda", cohereDevice: "gpu" } }).asr;
+  assert.equal(asr.device, "cuda");
+  assert.equal(asr.cohereDevice, "gpu");
+  assert.equal(server.sanitizeAppSettings({ asr: { device: "cpu" } }).asr.cohereDevice, "cpu");
+  assert.equal(server.sanitizeAppSettings({ asr: { cohereDevice: "cuda" } }).asr.cohereDevice, "auto");
+});
+
 test("getCrispAsrStatus reports runtime, pinned models, and 14 supported languages", () => {
   const status = server.getCrispAsrStatus();
   assert.equal(status.runtime.version, crispAsr.CRISPASR_VERSION);
