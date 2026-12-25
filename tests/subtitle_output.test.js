@@ -148,6 +148,28 @@ test("refreshDeliverableSubtitle re-renders SRT/VTT/ASS from the JSON per the di
   assert.equal(fs.readFileSync(transcript, "utf8"), "as recognized");
 });
 
+test("end-of-video cap applies to every deliverable including refresh, without modifying the editable cues", () => {
+  const dir = path.join(process.env.APP_DATA_DIR, "translations");
+  fs.mkdirSync(dir, {recursive:true});
+  const job = { transcriptJsonPath:path.join(dir, "duration.segments.json") };
+  fs.writeFileSync(job.transcriptJsonPath, JSON.stringify({duration:641.8}));
+  const input = [cueAt(641440,641600)];
+  const base = path.join(dir, "cap.zh-CN");
+  fs.writeFileSync(base + ".json", JSON.stringify(input));
+  for (const mode of ["",".bilingual"]) {
+    for (const ext of [".srt",".ass",".vtt"]) {
+      const file = base + mode + ext;
+      refreshDeliverableSubtitle(file, {}, job);
+      assert.match(fs.readFileSync(file,"utf8"), /0:10:41[.,]80/);
+    }
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(base+".json","utf8")),input);
+  assert.deepEqual(ends(getDisplaySubtitleSegments(input, {}, 641800)), [641800]);
+  assert.deepEqual(ends(input), [641600]);
+  assert.deepEqual(ends(getDisplaySubtitleSegments([cueAt(1000,1900),cueAt(1300,1500)], {displayTiming:false},1300)), [1300]);
+  assert.equal(getDisplaySubtitleSegments([{start:1,end:1.1}], {},1200)[0].end,1.2);
+});
+
 test("app.js: display-timing switch is sent with the style and deliverable downloads re-render", () => {
   const appSource = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
   const getStyle = appSource.match(/function getSubtitleStyleSettings\(\)[\s\S]*?\r?\n}\r?\n/)[0];

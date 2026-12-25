@@ -1212,6 +1212,19 @@ html[data-theme="light"] .environment-button[data-tone="ready"] {
   background: var(--st-warning-soft);
 }
 
+.subtitle-table td.needs-review {
+  background: var(--st-warning-soft);
+  box-shadow: inset 3px 0 0 var(--st-accent);
+}
+
+.subtitle-table td.needs-review::before {
+  content: attr(title);
+  display: block;
+  color: var(--st-accent);
+  font-size: 11px;
+  margin-left: 5px;
+}
+
 .subtitle-table tbody tr.is-source-edited td:nth-child(4) .editable-cell {
   border-color: var(--st-accent-border);
 }

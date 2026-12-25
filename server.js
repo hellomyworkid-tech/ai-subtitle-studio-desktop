@@ -9,6 +9,7 @@ const speakerRuntime = require("./electron/speaker-runtime");
 const os = require("node:os");
 const path = require("node:path");
 const localLlm = require("./local-llm.js");
+const review = require("./electron/translation-review.js");
 const crispAsr = require("./crisp-asr.js");
 const cudaRuntime = require("./electron/cuda-runtime");
 
@@ -2264,7 +2265,7 @@ async function handleRefreshSubtitle(req, res) {
   }
 
   try {
-    refreshDeliverableSubtitle(requestedFile, subtitleStyle);
+    refreshDeliverableSubtitle(requestedFile, subtitleStyle, jobs.get(payload.jobId));
   } catch (error) {
     return sendJson(res, 500, { error: error.message || "Failed to refresh ASS subtitle." });
   }
@@ -2322,7 +2323,7 @@ async function handleSaveSubtitlesAs(req, res) {
             style.videoSize = getVideoSize(job.inputPath);
           }
         }
-        refreshDeliverableSubtitle(srcPath, style);
+        refreshDeliverableSubtitle(srcPath, style, jobs.get(item.jobId));
       } catch {
         // fall back to copying the existing file
       }
@@ -2484,7 +2485,7 @@ async function handleTranslateLocked(req, res, payload) {
 
   // Deliverable files get display timing; the JSON keeps the recognized
   // timing (it is what the editor shows and what refreshes re-render from).
-  const displaySegments = getDisplaySubtitleSegments(translatedSegments, subtitleStyle);
+  const displaySegments = getDisplaySubtitleSegments(translatedSegments, subtitleStyle, subtitleMediaEndMs(job));
   fs.writeFileSync(translatedSrtPath, toSrt(displaySegments, "translated"), "utf8");
   fs.writeFileSync(bilingualSrtPath, toSrt(displaySegments, "bilingual"), "utf8");
   fs.writeFileSync(translatedAssPath, toAss(displaySegments, "translated", subtitleStyle), "utf8");
@@ -2954,10 +2955,10 @@ function writeCorrectedTranscriptSidecar(sidecarPath, sourceSidecar, correctedSe
         correctionText: String(segment.correctionText || "").trim(),
         translationSourceText: String(segment.translationSourceText || "").trim(),
         correctionTrusted: Boolean(segment.correctionTrusted),
-        wordStart: Number.isFinite(Number(segment.wordStart)) ? Number(segment.wordStart) : null,
-        wordEnd: Number.isFinite(Number(segment.wordEnd)) ? Number(segment.wordEnd) : null,
+        wordStart: segment.wordStart != null && Number.isFinite(Number(segment.wordStart)) ? Number(segment.wordStart) : null,
+        wordEnd: segment.wordEnd != null && Number.isFinite(Number(segment.wordEnd)) ? Number(segment.wordEnd) : null,
         ...(segment?.music === true ? { music: true } : {}),
-        ...(Number.isInteger(Number(segment?.speaker)) ? { speaker: Number(segment.speaker) } : {}),
+        ...(segment.speaker != null && Number.isInteger(Number(segment.speaker)) ? { speaker: Number(segment.speaker) } : {}),
         ...(Array.isArray(segment.words) && segment.words.length > 0
           ? { words: segment.words.map(toSidecarWordPayload).filter(Boolean) }
           : {})
@@ -3030,10 +3031,10 @@ function writeSemanticTranscriptSidecar(sidecarPath, sourceSidecar, semanticSegm
         sourceText,
         ...(correctionText ? { correctionText } : {}),
         ...(translationSourceText ? { translationSourceText } : {}),
-        wordStart: Number.isFinite(Number(segment.wordStart)) ? Number(segment.wordStart) : null,
-        wordEnd: Number.isFinite(Number(segment.wordEnd)) ? Number(segment.wordEnd) : null,
+        wordStart: segment.wordStart != null && Number.isFinite(Number(segment.wordStart)) ? Number(segment.wordStart) : null,
+        wordEnd: segment.wordEnd != null && Number.isFinite(Number(segment.wordEnd)) ? Number(segment.wordEnd) : null,
         ...(segment?.music === true ? { music: true } : {}),
-        ...(Number.isInteger(Number(segment?.speaker)) ? { speaker: Number(segment.speaker) } : {}),
+        ...(segment.speaker != null && Number.isInteger(Number(segment.speaker)) ? { speaker: Number(segment.speaker) } : {}),
         ...(Array.isArray(segment.words) && segment.words.length > 0
           ? { words: segment.words.map(toSidecarWordPayload).filter(Boolean) }
           : {})
@@ -3466,7 +3467,7 @@ async function handleSaveSubtitles(req, res) {
   if (!Object.values(outputs).every((filePath) => isInsideDataDir(filePath))) {
     return sendJson(res, 400, { error: "Invalid subtitle output path." });
   }
-  writeTranslationDeliverables(outputs, segments, subtitleStyle);
+  writeTranslationDeliverables(outputs, segments, subtitleStyle, job);
   const {
     translationPath: translatedSrtPath,
     bilingualPath: bilingualSrtPath,
@@ -3542,7 +3543,7 @@ async function handleExportLocked(req, res, payload, exportTarget) {
     refreshDeliverableSubtitle(subtitlePath, {
       ...payload.subtitleStyle,
       videoSize: getVideoSize(inputPath)
-    });
+    }, job || { inputPath, inputIsExternal: true });
   }
 
   const outputFolder = resolveExportOutputDir(payload);
@@ -9022,21 +9023,25 @@ function getVideoSize(inputPath) {
   }
 }
 
-function getMediaDurationSeconds(inputPath) {
+function getMediaDurationSeconds(inputPath, preferVideo = false) {
   const ffprobePath = resolveFfprobe();
   if (!ffprobePath || !inputPath || !fs.existsSync(inputPath)) {
     return 0;
   }
   const result = childProcess.spawnSync(
     ffprobePath,
-    ["-v", "error", "-show_entries", "format=duration", "-of", "json", inputPath],
+    ["-v", "error", ...(preferVideo ? ["-select_streams", "V:0"] : []),
+      "-show_entries", preferVideo ? "format=duration:stream=duration" : "format=duration", "-of", "json", inputPath],
     { encoding: "utf8", windowsHide: true, timeout: 10000 }
   );
   if (result.error || result.status !== 0) {
     return 0;
   }
   try {
-    return Number(JSON.parse(result.stdout || "{}")?.format?.duration || 0) || 0;
+    const info = JSON.parse(result.stdout || "{}");
+    const duration = Number(info.format?.duration) || 0;
+    const video = preferVideo && Number(info.streams?.[0]?.duration);
+    return video > 0 ? Math.min(video, duration || video) : duration;
   } catch {
     return 0;
   }
@@ -9621,7 +9626,7 @@ function importSubtitleBuffer(buffer, options = {}) {
   if (bilingual) {
     const subtitleStyle = normalizeSubtitleStyle(options.subtitleStyle);
     fs.mkdirSync(translationDir, { recursive: true });
-    Object.assign(job, writeTranslationDeliverables(translationDeliverablePaths(path.join(translationDir, `${jobId}.${targetLanguage}`)), segments, subtitleStyle));
+    Object.assign(job, writeTranslationDeliverables(translationDeliverablePaths(path.join(translationDir, `${jobId}.${targetLanguage}`)), segments, subtitleStyle, job));
     job.subtitleStyle = subtitleStyle;
     job.status = "translated";
   }
@@ -10095,8 +10100,8 @@ function translationDeliverablePaths(baseName) {
 
 // Deliverable files get display timing; the JSON keeps the cue timing (it is
 // what the editor shows and what refreshes re-render from).
-function writeTranslationDeliverables(paths, segments, subtitleStyle) {
-  const displaySegments = getDisplaySubtitleSegments(segments, subtitleStyle);
+function writeTranslationDeliverables(paths, segments, subtitleStyle, job) {
+  const displaySegments = getDisplaySubtitleSegments(segments, subtitleStyle, subtitleMediaEndMs(job));
   fs.writeFileSync(paths.translationPath, toSrt(displaySegments, "translated"), "utf8");
   fs.writeFileSync(paths.bilingualPath, toSrt(displaySegments, "bilingual"), "utf8");
   fs.writeFileSync(paths.translationAssPath, toAss(displaySegments, "translated", subtitleStyle), "utf8");
@@ -10191,12 +10196,12 @@ function sidecarSegmentsToSubtitleSegments(payload) {
         correctionTrusted: Boolean(segment?.correctionTrusted),
         translatedText: "",
         timingSource: "word",
-        wordStart: Number.isFinite(Number(segment.wordStart)) ? Number(segment.wordStart) : null,
-        wordEnd: Number.isFinite(Number(segment.wordEnd)) ? Number(segment.wordEnd) : null,
+        wordStart: segment.wordStart != null && Number.isFinite(Number(segment.wordStart)) ? Number(segment.wordStart) : null,
+        wordEnd: segment.wordEnd != null && Number.isFinite(Number(segment.wordEnd)) ? Number(segment.wordEnd) : null,
         ...(words.length > 0 ? { words } : {}),
         ...confidence,
         ...(segment?.music === true ? { music: true } : {}),
-        ...(Number.isInteger(Number(segment?.speaker)) ? { speaker: Number(segment.speaker) } : {}),
+        ...(segment.speaker != null && Number.isInteger(Number(segment.speaker)) ? { speaker: Number(segment.speaker) } : {}),
         ...(Number.isFinite(Number(segment?.no_speechProb)) ? { no_speechProb: Number(segment.no_speechProb) } : {})
       };
     })
@@ -10210,8 +10215,9 @@ function getSidecarSegmentWords(payload, segment) {
   }
 
   const words = Array.isArray(payload?.words) ? payload.words : [];
-  const wordStart = Number(segment?.wordStart);
-  const wordEnd = Number(segment?.wordEnd);
+  if (segment?.wordStart == null || segment?.wordEnd == null) return [];
+  const wordStart = Number(segment.wordStart);
+  const wordEnd = Number(segment.wordEnd);
   if (
     !Number.isInteger(wordStart) ||
     !Number.isInteger(wordEnd) ||
@@ -11520,7 +11526,7 @@ function collectCueWordBoundaries(words, startMs, endMs, chars) {
     return null;
   }
   const inCue = [];
-  for (const word of words) {
+  for (const [wordIndex, word] of words.entries()) {
     const wordStartMs = Number(word?.start) * 1000;
     const wordEndMs = Number(word?.end) * 1000;
     const text = String(word?.text || "").replace(/\s+/g, "");
@@ -11529,7 +11535,7 @@ function collectCueWordBoundaries(words, startMs, endMs, chars) {
     }
     const middleMs = (wordStartMs + wordEndMs) / 2;
     if (middleMs >= startMs && middleMs <= endMs) {
-      inCue.push({ text, startMs: wordStartMs, endMs: wordEndMs });
+      inCue.push({ wordIndex, text, startMs: wordStartMs, endMs: wordEndMs });
     }
   }
   const compactIndex = [];
@@ -11547,6 +11553,9 @@ function collectCueWordBoundaries(words, startMs, endMs, chars) {
     consumed += Array.from(inCue[index].text).length;
     boundaries.push({
       offset: compactIndex[consumed],
+      firstWord: inCue[0].wordIndex,
+      nextWord: inCue[index + 1].wordIndex,
+      lastWord: inCue[inCue.length - 1].wordIndex,
       leftEndMs: inCue[index].endMs,
       rightStartMs: inCue[index + 1].startMs,
       gapMs: inCue[index + 1].startMs - inCue[index].endMs
@@ -11565,7 +11574,7 @@ function choosePauseForTurnBoundary(wordBoundaries, boundaryMs, isUsableOffset) 
     if (
       candidate.gapMs < SPEAKER_TURN_MIN_PAUSE_MS ||
       Math.abs(middleMs - boundaryMs) > SPEAKER_TURN_WORD_WINDOW_MS ||
-      !isUsableOffset(candidate.offset)
+      !isUsableOffset(candidate.offset, candidate)
     ) {
       continue;
     }
@@ -11714,12 +11723,25 @@ function splitSegmentsAtSpeakerTurns(segments, sidecar = null, options = {}) {
       const boundary = inside[index];
       if (wordBoundaries) {
         const nextBoundary = index + 1 < inside.length ? inside[index + 1] : Infinity;
-        const pause = choosePauseForTurnBoundary(wordBoundaries, boundary, (offset) => {
+        const pause = choosePauseForTurnBoundary(wordBoundaries, boundary, (offset, candidate) => {
           const nextLimit = wordBoundaries.find((candidate) => (candidate.leftEndMs + candidate.rightStartMs) / 2 >= nextBoundary);
-          return isUsableCut(offset, previousOffset, nextLimit ? nextLimit.offset : chars.length);
+          if (isUsableCut(offset, previousOffset, nextLimit ? nextLimit.offset : chars.length)) return true;
+          // Short replies can be a whole turn. Require agreement between
+          // BOTH speaker edges and the actual word pause, never a ratio cut.
+          const { leftEndMs, rightStartMs, gapMs } = candidate;
+          const nextStart = nextStartByBoundary.get(boundary);
+          if (inside.length !== 1 || gapMs < 180 || !Number.isFinite(nextStart) || nextStart < boundary ||
+              leftEndMs - startMs < 300 || endMs - rightStartMs < 300 ||
+              Math.abs(leftEndMs - boundary) > 220 || Math.abs(rightStartMs - nextStart) > 220 ||
+              isBadCjkCut(chars, offset)) return false;
+          const parts = [chars.slice(0, offset), chars.slice(offset)];
+          if (parts.some(part => part.filter(c => /[\p{L}\p{N}]/u.test(c)).length < 2)) return false;
+          const left = dominantSpeakerForSpanMs(turns, startMs, leftEndMs);
+          const right = dominantSpeakerForSpanMs(turns, rightStartMs, endMs);
+          return left !== null && right !== null && left !== right;
         });
         if (pause) {
-          cuts.push({ boundary, offset: pause.offset, leftEndMs: pause.leftEndMs, rightStartMs: pause.rightStartMs });
+          cuts.push({ boundary, ...pause });
           previousOffset = pause.offset;
         } else {
           appendTaskLog(
@@ -11792,7 +11814,7 @@ function splitSegmentsAtSpeakerTurns(segments, sidecar = null, options = {}) {
 
     const srtTimeFormat = typeof segment.start === "string";
     const formatTime = (ms) => (srtTimeFormat ? formatSrtTime(ms) : ms / 1000);
-    const partSegments = parts.map((part) => {
+    const partSegments = parts.map((part, partIndex) => {
       const partSegment = { ...segment, [textKey]: part.text, start: formatTime(part.startMs), end: formatTime(part.endMs) };
       for (const field of READABILITY_SPLIT_AUX_TEXT_FIELDS) {
         if (typeof partSegment[field] === "string" && partSegment[field]) {
@@ -11806,6 +11828,16 @@ function splitSegmentsAtSpeakerTurns(segments, sidecar = null, options = {}) {
       delete partSegment.wordEnd;
       if (partSegment.timingSource === "word") {
         delete partSegment.timingSource;
+      }
+      if (wordBoundaries) {
+        const wordStart = partIndex ? cuts[partIndex - 1].nextWord : cuts[0].firstWord;
+        const wordEnd = cuts[partIndex]?.nextWord ?? cuts[0].lastWord + 1;
+        const words = getSidecarSegmentWords(sidecar, { wordStart, wordEnd });
+        if (words.length && words.map(w => w.text).join("").replace(/\s+/g, "") === part.text.replace(/\s+/g, "")) {
+          const confidence = getSegmentWordConfidence(words);
+          if (confidence.minProbability !== undefined) delete partSegment.lowConfidence;
+          Object.assign(partSegment, { wordStart, wordEnd, words, timingSource: "word" }, confidence);
+        }
       }
       // Each part now lies inside a single turn BY CONSTRUCTION (it was cut at
       // turn boundaries), so attribute it to the turn it overlaps most without
@@ -17240,6 +17272,7 @@ function normalizeEditedSegments(segments) {
       end: String(segment.end || "").trim(),
       sourceText: String(segment.sourceText || "").trim(),
       translatedText: String(segment.translatedText || "").trim(),
+      ...(segment.translationReview ? { translationReview: String(segment.translationReview).trim().slice(0, 80) } : {}),
       // Metadata markers must survive a save round-trip: music/lowConfidence
       // drive ASS styling, speaker drives merge constraints and colors.
       ...(segment.music === true ? { music: true } : {}),
@@ -17356,7 +17389,8 @@ function applyTranslationProgress(segments, progressPath) {
       cached &&
       String(cached.sourceText || "").trim() === String(segment.sourceText || "").trim() &&
       String(cached.translationSourceText || cached.correctionText || "").trim() === String(segment.translationSourceText || segment.correctionText || "").trim() &&
-      String(cached.translatedText || "").trim();
+      String(cached.translatedText || "").trim() &&
+      !hasEmbeddedTranslationKey(cached.translatedText, getSegmentTranslationSourceText(segment));
     return {
       ...segment,
       translatedText: canReuse ? String(cached.translatedText).trim() : "",
@@ -18390,7 +18424,8 @@ function lookupTranslationMemory(memory, segment, targetLanguage) {
   if (!entry || entry.continuation || String(entry.targetLanguage || "") !== String(targetLanguage || "")) {
     return "";
   }
-  return String(entry.translatedText || "").trim();
+  const text = String(entry.translatedText || "").trim();
+  return hasEmbeddedTranslationKey(text, key) ? "" : text;
 }
 
 function recordTranslationMemoryEntries(memory, segments, targetLanguage, model = "") {
@@ -18401,7 +18436,7 @@ function recordTranslationMemoryEntries(memory, segments, targetLanguage, model 
   for (const segment of segments || []) {
     const sourceText = normalizeTranslationMemoryKey(getSegmentTranslationSourceText(segment));
     const translatedText = String(segment?.translatedText || "").trim();
-    if (!sourceText || !translatedText || segment?.translationFallback) {
+    if (!sourceText || !translatedText || segment?.translationFallback || segment?.translationReview || segment?.musicSkipped || hasEmbeddedTranslationKey(translatedText, sourceText)) {
       continue;
     }
     memory.entries[hashTranslationMemoryKey(sourceText)] = {
@@ -18559,7 +18594,7 @@ function mergeGlossaryWithAutoTerms(userGlossary, autoTerms) {
   const userSources = new Set(
     userText
       .split(/\r?\n/)
-      .map((line) => line.split(/→|->|：|:/)[0].trim().toLowerCase())
+      .flatMap((line) => line.split(/→|->|=|：|:/)[0].split(/[|｜]/).map(s => s.trim().toLowerCase()))
       .filter(Boolean)
   );
   const autoLines = [];
@@ -18586,7 +18621,8 @@ async function extractGlossaryTerms(segments, llmConfig, taskId = "", options = 
     return [];
   }
   const targetLanguage = llmConfig?.targetLanguage || "zh-CN";
-  const sourceHash = autoGlossaryCacheKey(fullText, targetLanguage);
+  const local = isLocalTranslationModel(llmConfig);
+  const sourceHash = autoGlossaryCacheKey(fullText, local ? targetLanguage + "/names-v1/" + llmConfig.model : targetLanguage);
   const cachePath = getAutoGlossaryCachePath(options.jobId);
   const cached = loadAutoGlossaryCache(cachePath, sourceHash);
   if (cached) {
@@ -18594,6 +18630,26 @@ async function extractGlossaryTerms(segments, llmConfig, taskId = "", options = 
     return cached;
   }
 
+  // Translation-only models often translate the glossary extraction
+  // instructions verbatim. Give them just the recurring names as JSON.
+  const names = local ? review.localNameCandidates(fullText) : [];
+  if (names.length) {
+    const object = Object.fromEntries(names.map((name, i) => [String(i + 1), name]));
+    const payload = await requestOpenAiCompatibleChat(llmConfig.baseUrl + "/chat/completions", {
+      model: llmConfig.model,
+      messages: [{ role: "user", content: buildLocalTranslatorPrompt(object, targetLanguage, "", {
+        context: "这些是人名或机构名。每项只返回一个通用译名，不添加称谓、读音或解释。"
+      }) }],
+      ...LOCAL_TRANSLATOR_SAMPLING
+    }, getTranslationRequestTimeoutMs(names.length), "Local name translation timed out.", llmConfig, taskId);
+    const parsed = parseLocalTranslatorObject(extractOpenAiCompatibleText(payload).content, Object.keys(object));
+    const terms = names.flatMap((source, i) => {
+      const value = parsed[i + 1];
+      return review.usableName(source, value, targetLanguage) ? [{ source, target: value.trim() }] : [];
+    });
+    saveAutoGlossaryCache(cachePath, sourceHash, terms);
+    return terms;
+  }
   const chunks = chunkSegmentsForAutoGlossary(segments);
   const terms = [];
   const seen = new Set();
@@ -18615,8 +18671,104 @@ async function extractGlossaryTerms(segments, llmConfig, taskId = "", options = 
   return terms;
 }
 
+function localTranslationIssue(row, language, config, rows) {
+  const source = getSegmentPrimaryTranslationText(row);
+  if (row.musicSkipped || isMusicSubtitleSegment(row) || isNonSpeechSubtitleMarker(source)) return "";
+  if (row.translationFallback) return "翻译失败，已保留原文";
+  const issue = review.translationIssue(source, row.translatedText, language, config.localTerms);
+  if (issue) return issue;
+  const previous = [];
+  const index = config.localPositions.get(Number(row.id));
+  for (let i = index - 1; i >= 0 && previous.length < 2; i--) {
+    const other = rows[i];
+    if (other.translationFallback || other.translationReview || hasKnownSpeakerChange(other, row) ||
+        parseSrtTime(rows[i+1].start) - parseSrtTime(other.end) > 1800) break;
+    previous.unshift(other);
+  }
+  return review.dialogueIssue(source, row.translatedText, language, previous);
+}
+
+// For a pronoun retry let Hy-MT2 translate one neighbouring line in the
+// same value. Only accept an exact separator match; never estimate where
+// the translation of the reference line stops. Neither source is edited.
+function localReviewConfig(config, row, rows, targetLanguage) {
+  const reason = row.translationReview;
+  const retry = { ...config, separateLocalCues: true, reviewReason: reason };
+  if (!Object.values(review.personIssues).includes(reason)) return retry;
+  const pos = config.localPositions.get(Number(row.id));
+  const before = reason === review.personIssues.listener;
+  const other = rows[pos + (before ? -1 : 1)];
+  if (reason === review.personIssues.third) {
+    const traditional = /^zh-(tw|hk|hant)/i.test(targetLanguage);
+    retry.glossary = mergeGlossaryWithAutoTerms(config.glossary, [{source:"本人",target:traditional ? "當事人" : "当事人"}]);
+  }
+  if (!Number.isInteger(row.speaker) || row.speaker !== other?.speaker ||
+      other.translationFallback || other.translationReview || isMusicSubtitleSegment(other)) return retry;
+  const gap = before ? parseSrtTime(row.start) - parseSrtTime(other.end) : parseSrtTime(other.start) - parseSrtTime(row.end);
+  const reference = getSegmentPrimaryTranslationText(other);
+  if (gap >= 0 && gap <= 1800 && reference && reference.length <= 80 && !reference.includes(LOCAL_TRANSLATOR_SEPARATOR)) {
+    retry.reviewReference = { before, reference };
+  }
+  return retry;
+}
+
+// Review also covers old checkpoints and translation memory. Each suspect
+// cue gets at most one separate request, outside the structural JSON retry
+// loop. A failed review never discards a readable first translation.
+async function reviewLocalTranslations(rows, targetLanguage, config, taskId, options, memory) {
+  const flagged = [];
+  for (const row of rows) {
+    const issue = localTranslationIssue(row, targetLanguage, config, rows);
+    delete row.translationReview;
+    if (!issue) continue;
+    row.translationReview = issue;
+    flagged.push(row);
+  }
+  const pending = flagged.filter(row => !row.translationFallback);
+  let repaired = 0;
+  for (const [index, row] of pending.entries()) {
+    assertTranslationNotCancelled(options);
+    setTaskProgress(taskId, 95 + Math.floor(4 * index / pending.length), "译文复核 " + (index + 1) + "/" + pending.length);
+    appendTaskLog(taskId, "第 " + row.id + " 条" + row.translationReview + "，正在单独重译。");
+    try {
+      const [replacement] = await translateBatchWithLocalTranslator([row], targetLanguage,
+        localReviewConfig(config, row, rows, targetLanguage), rows, taskId);
+      assertTranslationNotCancelled(options);
+      if (!localTranslationIssue(replacement, targetLanguage, config, rows)) {
+        row.translatedText = replacement.translatedText;
+        delete row.translationReview;
+        repaired++;
+      }
+    } catch (error) {
+      assertTranslationNotCancelled(options);
+      if (!isRecoverableTranslationError(error)) throw error;
+      appendTaskLog(taskId, "第 " + row.id + " 条重译未通过，已标记待复核。");
+    }
+    if ((index + 1) % 10 === 0) writeProgressSegments(options.progressPath, rows);
+  }
+  const remaining = flagged.length - repaired;
+  appendTaskLog(taskId, "译文检查完成，已修正 " + repaired + " 条，待复核 " + remaining + " 条。");
+  if (flagged.length) writeProgressSegments(options.progressPath, rows);
+  if (memory) {
+    for (const row of flagged) {
+      const key = hashTranslationMemoryKey(normalizeTranslationMemoryKey(getSegmentTranslationSourceText(row)));
+      if (memory.entries[key]?.targetLanguage === targetLanguage) delete memory.entries[key];
+    }
+    recordTranslationMemoryEntries(memory, rows, targetLanguage, config.model);
+    saveTranslationMemory(options.memoryPath, memory);
+  }
+}
+
 async function translateWithProvider(segments, targetLanguage, config, taskId = "", options = {}) {
   const translated = applyTranslationProgress(segments, options.progressPath);
+  const local = isLocalTranslationModel(config);
+  const indexById = new Map(translated.map((segment, index) => [Number(segment.id), index]));
+  if (local) {
+    config = { ...config, localTerms: review.glossaryEntries(config.glossary), localPositions: indexById };
+    for (const row of translated) {
+      if (row.translationFallback) Object.assign(row, { translatedText: "", translationFallback: false, translationError: "" });
+    }
+  }
   // Music/lyric cues keep their original text instead of going through the
   // LLM batches. This runs BEFORE translation memory so a stale memorized
   // music translation no longer wins, and before the pending list is
@@ -18656,11 +18808,11 @@ async function translateWithProvider(segments, targetLanguage, config, taskId = 
     }
   }
   const pending = translated.filter((segment) => !String(segment.translatedText || "").trim());
-  const batches = isLocalTranslationModel(config)
-    ? chunkLocalTranslatorBatches(pending, config.batchSize)
+  const batches = local
+    ? splitAdjacentCues(pending, indexById).flatMap(run => chunkLocalTranslatorBatches(run, config.batchSize))
     : chunkTranslationBatches(pending, config.batchSize);
-  const indexById = new Map(translated.map((segment, index) => [Number(segment.id), index]));
   if (pending.length === 0) {
+    if (local) await reviewLocalTranslations(translated, targetLanguage, config, taskId, options, memory);
     setTaskProgress(taskId, 100, `Translation: resumed ${segments.length}/${segments.length} subtitles`);
     return translated;
   }
@@ -18709,7 +18861,7 @@ async function translateWithProvider(segments, targetLanguage, config, taskId = 
       }
     }
     writeProgressSegments(options.progressPath, translated);
-    if (memory && options.memoryPath) {
+    if (!local && memory && options.memoryPath) {
       recordTranslationMemoryEntries(memory, batchResult, targetLanguage, config.model);
       saveTranslationMemory(options.memoryPath, memory);
     }
@@ -18733,6 +18885,7 @@ async function translateWithProvider(segments, targetLanguage, config, taskId = 
     throw hardError;
   }
 
+  if (local) await reviewLocalTranslations(translated, targetLanguage, config, taskId, options, memory);
   return translated;
 }
 
@@ -19244,6 +19397,18 @@ function chunkTranslationBatches(segments, batchSize) {
 }
 
 // Batches of about `batchSize` cues that never split a unit.
+function splitAdjacentCues(segments, positions) {
+  const runs = [];
+  let last = -2;
+  for (const row of segments) {
+    const position = positions.get(Number(row.id));
+    if (position !== last + 1) runs.push([]);
+    runs.at(-1).push(row);
+    last = position;
+  }
+  return runs;
+}
+
 function chunkLocalTranslatorBatches(segments, batchSize) {
   const batches = [];
   let current = [];
@@ -19264,10 +19429,8 @@ function chunkLocalTranslatorBatches(segments, batchSize) {
 // the batch, as Hy-MT2's terminology template.
 function buildLocalTranslatorTerminology(glossary, batchText) {
   const terms = [];
-  for (const line of normalizeGlossary(glossary).split("\n")) {
-    const [source, ...rest] = line.split(/\s*(?:→|->|=|：|:)\s*/);
-    const target = rest.join(" ").trim();
-    if (source && target && batchText.includes(source.trim())) {
+  for (const {source, target} of review.glossaryEntries(glossary)) {
+    if (review.termOccurs(source, batchText)) {
       terms.push(`${source.trim()} 翻译成 ${target}`);
     }
   }
@@ -19278,11 +19441,12 @@ function buildLocalTranslatorTerminology(glossary, batchText) {
 // line. 7B scored better with that (COMET 72.3 vs 71.2, fewer broken
 // answers); the 1.8B model sometimes echoed the whole prompt and did better
 // without it (69.4 vs 68.6).
-function buildLocalTranslatorPrompt(object, targetLanguage, glossary = "", { inlineData = true } = {}) {
+function buildLocalTranslatorPrompt(object, targetLanguage, glossary = "", { inlineData = true, context = "" } = {}) {
   const data = JSON.stringify(object);
   const language = localTranslatorLanguageName(targetLanguage);
   return [
     buildLocalTranslatorTerminology(glossary, Object.values(object).join("\n")),
+    ...(context ? [context] : []),
     "# 任务目标",
     inlineData ? `将下方 ${data} 中的 JSON 格式数据翻译为 ${language}。` : `将下方的 JSON 格式数据翻译为 ${language}。`,
     "",
@@ -19295,6 +19459,18 @@ function buildLocalTranslatorPrompt(object, targetLanguage, glossary = "", { inl
     "# 数据输入",
     data
   ].filter((line, index) => index > 0 || line).join("\n");
+}
+
+// Hy-MT2 may drop both separators between fields, e.g. 译文。」「42」「下句。
+// Check both sides of the number: a single quoted number is ordinary speech.
+// Keep numeric lists from the source, even when the model changes quote style.
+function hasEmbeddedTranslationKey(value, source) {
+  const marker = /["”」』]\s*(?:[,，]\s*)?["“「『]\s*([0-9０-９]+)\s*["”」』]\s*(?:[:：]\s*)?["“「『]/gu;
+  const keys = text => Array.from(String(text || "").matchAll(marker), m => m[1].normalize("NFKC"));
+  const embedded = keys(value);
+  if (!embedded.length) return false;
+  const original = keys(source);
+  return embedded.some((key, index) => original[index] !== key);
 }
 
 // The model's JSON object; failing strict JSON (small models write 」 for a
@@ -19444,19 +19620,58 @@ function explainLocalModelError(error) {
   return error;
 }
 
+function localDialogueContext(batch, units, allSegments, config) {
+  const positions = config.localPositions || new Map(allSegments.map((s, i) => [Number(s.id), i]));
+  const speaker = s => Number.isInteger(s?.speaker) ? "说话人" + s.speaker : "未知";
+  const adjacent = (edge, step, count) => {
+    let i = positions.get(Number(edge.id));
+    const out = [];
+    while (out.length < count && allSegments[i + step]) {
+      const row = allSegments[i + step];
+      const gap = step > 0 ? parseSrtTime(row.start) - parseSrtTime(allSegments[i].end)
+        : parseSrtTime(allSegments[i].start) - parseSrtTime(row.end);
+      if (gap > 5000 || isMusicSubtitleSegment(row)) break;
+      const line = getSegmentPrimaryTranslationText(row).replace(/\s+/g, " ").slice(0, 96);
+      const known = config.reviewReason && !row.translationReview && !row.translationFallback && row.translatedText;
+      out.push(speaker(row) + "「" + line + "」" + (known ? "（" + known.replace(/\s+/g, " ").slice(0, 96) + "）" : ""));
+      i += step;
+    }
+    return (step === 1 ? out : out.reverse()).join(" ");
+  };
+  const before = adjacent(batch[0], -1, 4);
+  const after = adjacent(batch.at(-1), 1, 2);
+  const labels = units.map(unit => speaker(batch[unit[0]]));
+  return [
+    "结合对话判断说话对象、身份和省略的主语，保持人称、称谓、专名一致。无法确定时保留省略，不补写性别或身份。",
+    before && "前文（仅供参考，不输出）：" + before,
+    after && "后文（仅供参考，不输出）：" + after,
+    labels.some(s => s !== "未知") && "输入各项依次由以下人物说出（不要输出标签）：" + labels.join("、"),
+    config.reviewReason && "上一次译文" + config.reviewReason + "。请重新完整翻译，只给一个符合语境的译文，严格使用指定译名。"
+  ].filter(Boolean).join("\n");
+}
+
 async function translateBatchWithLocalTranslator(batch, targetLanguage, config, allSegments = batch, taskId = "") {
-  const units = config.separateLocalCues ? batch.map((_, index) => [index]) : groupLocalTranslatorUnits(batch);
+  const separated = config.separateLocalCues || (config.localPositions && splitAdjacentCues(batch, config.localPositions).length > 1);
+  const units = separated ? batch.map((_, index) => [index]) : groupLocalTranslatorUnits(batch);
   const object = {};
   for (const unit of units) {
     object[String(batch[unit[0]].id)] = unit
       .map((index) => getSegmentPrimaryTranslationText(batch[index]))
       .join(` ${LOCAL_TRANSLATOR_SEPARATOR} `);
   }
+  const reference = batch.length === 1 && config.reviewReference;
+  if (reference) {
+    const id = String(batch[0].id);
+    const pair = [object[id], reference.reference];
+    if (reference.before) pair.reverse();
+    object[id] = pair.join(" " + LOCAL_TRANSLATOR_SEPARATOR + " ");
+  }
   const payload = await requestOpenAiCompatibleChat(`${config.baseUrl}/chat/completions`, {
     model: config.model,
     messages: [{
       role: "user",
       content: buildLocalTranslatorPrompt(object, targetLanguage, config.glossary, {
+        context: localDialogueContext(batch, units, allSegments, config),
         inlineData: localLlm.getLocalLlmModel(config.model)?.inlineData !== false
       })
     }],
@@ -19469,7 +19684,33 @@ async function translateBatchWithLocalTranslator(batch, targetLanguage, config, 
   const items = [];
   let retryWithoutGrouping = false;
   for (const unit of units) {
-    const value = String(parsed[String(batch[unit[0]].id)] ?? "").trim();
+    const key = String(batch[unit[0]].id);
+    let raw = parsed[key];
+    // On a single paired retry some models return just the two lines
+    // separated by |||, sometimes inside a speaker label. Do not guess
+    // keys for JSON, multiline output or a regular translation batch.
+    if (reference && raw == null && !Object.keys(parsed).length) {
+      const plain = String(response.content || "").trim();
+      if (!/[{}\[\]\r\n]|(?:^|\s)["“「]?\d+["”」]?\s*[:：]/u.test(plain)) raw = plain;
+    }
+    // Reject the whole unit before proportional splitting or partial saves.
+    // Clean siblings stay in the result and the existing retry handles the rest.
+    if (raw == null) continue;
+    if ((typeof raw !== "string" && typeof raw !== "number") || hasEmbeddedTranslationKey(raw, object[key]) ||
+        (/前文（仅供参考|后文（仅供参考|# (?:任务目标|数据输入|严格约束)|输入各项依次由以下人物/.test(raw) &&
+          !object[key].includes(String(raw)))) {
+      appendTaskLog(taskId, "本地翻译：第 " + key + " 条返回格式异常，已丢弃这段译文。");
+      if (unit.length > 1) retryWithoutGrouping = true;
+      continue;
+    }
+    let value = String(raw).trim();
+    if (reference) {
+      value = value.replace(/^说话人\d+\s*「([^「」]+)」$/u, "$1");
+      if (/说话人\d+|[{}]|\d+["」”]\s*[:：]/u.test(value)) continue;
+      const pair = value.split(LOCAL_TRANSLATOR_SEPARATOR).map(s => s.trim());
+      if (pair.length !== 2 || !pair.every(s => /[\p{L}\p{N}]/u.test(s))) continue;
+      value = pair[reference.before ? 1 : 0];
+    }
     if (!value) {
       continue;
     }
@@ -20406,8 +20647,41 @@ function tidySubtitleDisplayTiming(segments) {
 
 // Segments as they should be rendered into deliverable files for this style
 // (subtitleStyle.displayTiming === false keeps the recognized timing).
-function getDisplaySubtitleSegments(segments, subtitleStyle = {}) {
-  return subtitleStyle?.displayTiming === false ? segments : tidySubtitleDisplayTiming(segments);
+function getDisplaySubtitleSegments(segments, subtitleStyle = {}, mediaEndMs = 0) {
+  const display = subtitleStyle?.displayTiming === false ? segments : tidySubtitleDisplayTiming(segments);
+  if (!Number.isFinite(mediaEndMs) || mediaEndMs <= 0) return display;
+  const limit = Math.floor(mediaEndMs);
+  // Cap the deliverables only. Keep the original timecodes in the editor.
+  return display.filter(cue => parseSubtitleTimeValueMs(cue.start) < limit).map(cue =>
+    parseSubtitleTimeValueMs(cue.end) > limit
+      ? { ...cue, end: typeof cue.end === "number" ? limit / 1000 : formatSrtTime(limit) }
+      : cue);
+}
+
+// One measurement for all formats, invalidated when the source changes.
+const subtitleDurationCache = new Map();
+function subtitleMediaEndMs(job) {
+  if (!job) return 0;
+  for (const file of [job.inputPath, job.audioPath]) {
+    if (!isUsableInputPath(file, job)) continue;
+    try {
+      const stat = fs.statSync(file);
+      const cached = subtitleDurationCache.get(file);
+      if (cached?.size === stat.size && cached.mtime === stat.mtimeMs) return cached.ms;
+      const ms = Math.floor(getMediaDurationSeconds(file, true) * 1000);
+      if (Number.isFinite(ms) && ms > 0) {
+        if (subtitleDurationCache.size >= 128) subtitleDurationCache.delete(subtitleDurationCache.keys().next().value);
+        subtitleDurationCache.set(file, { size: stat.size, mtime: stat.mtimeMs, ms });
+        return ms;
+      }
+    } catch {}
+  }
+  if (job.transcriptJsonPath && isInsideDataDir(job.transcriptJsonPath)) {
+    try {
+      return Math.floor(Number(JSON.parse(fs.readFileSync(job.transcriptJsonPath, "utf8")).duration) * 1000) || 0;
+    } catch {}
+  }
+  return 0;
 }
 
 function toSrt(segments, mode) {
@@ -20455,7 +20729,7 @@ const REFRESHABLE_SUBTITLE_EXTENSIONS = new Set([".ass", ".srt", ".vtt"]);
 // from its translation JSON with the current style and display-timing
 // switch. Files without a sibling translation JSON (e.g. a transcript) are
 // left as they are.
-function refreshDeliverableSubtitle(subtitlePath, subtitleStyle) {
+function refreshDeliverableSubtitle(subtitlePath, subtitleStyle, job) {
   const extension = path.extname(subtitlePath).toLowerCase();
   if (!REFRESHABLE_SUBTITLE_EXTENSIONS.has(extension)) {
     return;
@@ -20472,7 +20746,8 @@ function refreshDeliverableSubtitle(subtitlePath, subtitleStyle) {
     }
 
     const mode = /\.bilingual\.(ass|srt|vtt)$/i.test(subtitlePath) ? "bilingual" : "translated";
-    const displaySegments = getDisplaySubtitleSegments(segments, subtitleStyle);
+    job ||= Array.from(jobs.values()).find(item => item.translationJsonPath === jsonPath);
+    const displaySegments = getDisplaySubtitleSegments(segments, subtitleStyle, subtitleMediaEndMs(job));
     const content = extension === ".ass"
       ? toAss(displaySegments, mode, subtitleStyle)
       : extension === ".srt"
@@ -21546,6 +21821,7 @@ module.exports = {
   normalizeSubtitleStyle,
   tidySubtitleDisplayTiming,
   getDisplaySubtitleSegments,
+  subtitleMediaEndMs,
   refreshDeliverableSubtitle,
   applyTranscriptEdits,
   resolveXxlDevice,

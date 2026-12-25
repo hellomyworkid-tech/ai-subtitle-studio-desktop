@@ -1168,6 +1168,20 @@ test("filtering aligns both previews and the audio with a visible cue, including
   assert.equal(run("selectedSubtitleIndex"),-1);
 });
 
+test("review filter works without speaker labels and clears the warning on the edited translation", () => {
+  const {run,page} = previewPage();
+  run('var edits=[], realCell=createEditableCell; createEditableCell=(v,p,edit)=>{edits.push(edit);return realCell(v,p,edit)}');
+  run('renderSubtitles([{id:1,sourceText:"one",translatedText:"甲"},{id:2,sourceText:"two",translatedText:"乙",translationReview:"疑似漏译"}],2)');
+  run('subtitleSpeakerFilter="review"; renderSubtitleTableFromCurrentSegments()');
+  assert.equal(run("selectedSubtitleIndex"),1);
+  assert.equal(page.element("#subtitleFilterMeta").textContent,"匹配 1 / 2 条");
+  run('edits.at(-1)("已校对")');
+  assert.equal(run("currentSubtitleSegments[1].translationReview"),"");
+  assert.equal(run("currentSubtitleSegments[0].translatedText"),"甲");
+  run("renderSubtitleTableFromCurrentSegments()");
+  assert.equal(run("selectedSubtitleIndex"),-1);
+});
+
 test("late audio metadata cannot start an obsolete cue after filtering or a file switch", () => {
   const {run,page,search,play,plays,audio} = previewPage();
   audio.readyState = 0;

@@ -18,6 +18,5 @@ test("the auto-glossary cache key depends on the target language", () => {
   assert.equal(autoGlossaryCacheKey(text, "zh-CN"), autoGlossaryCacheKey(text, "zh-CN"));
   assert.notEqual(autoGlossaryCacheKey(text, "zh-CN"), autoGlossaryCacheKey(text, "en"));
   assert.notEqual(autoGlossaryCacheKey(text, "zh-CN"), autoGlossaryCacheKey(`${text}。`, "zh-CN"));
-  const source = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
-  assert.match(source, /const sourceHash = autoGlossaryCacheKey\(fullText, targetLanguage\);/);
+  assert.notEqual(autoGlossaryCacheKey(text, "zh-CN"), autoGlossaryCacheKey(text, "zh-CN/names-v1/test"));
 });

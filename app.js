@@ -4012,6 +4012,7 @@ function renderSubtitles(segments, count, pendingRows = []) {
       end: segment.end || "",
       sourceText: segment.sourceText || "",
       translatedText: segment.translatedText || "",
+      translationReview: String(segment.translationReview || ""),
       speaker: Number.isInteger(parsedSpeaker) && parsedSpeaker >= 0 ? parsedSpeaker : null,
       lowConfidence: Boolean(segment.lowConfidence),
       music: Boolean(segment.music),
@@ -4365,11 +4366,21 @@ function buildSubtitleRow(segment, index) {
   }
   const translatedCell = createEditableCell(segment.translatedText || "", "\u5f85\u7ffb\u8bd1", (value) => {
     currentSubtitleSegments[index].translatedText = value;
+    if (segment.translationReview && value) {
+      segment.translationReview = "";
+      translatedCell.classList.remove("needs-review");
+      translatedCell.title = "";
+      renderSubtitleSpeakerFilters();
+    }
     cacheSubtitleRowHeight(index, row);
     if (selectedSubtitleIndex === index) {
       updateLiveSubtitlePreviews();
     }
   });
+  if (segment.translationReview) {
+    translatedCell.classList.add("needs-review");
+    translatedCell.title = "待复核 · " + segment.translationReview;
+  }
   sourceCell.addEventListener("focusin", () => selectSubtitleCue(index, row));
   translatedCell.addEventListener("focusin", () => selectSubtitleCue(index, row));
   row.append(
@@ -8416,7 +8427,8 @@ function renderSubtitleSpeakerFilters() {
     }
   }
   subtitleSpeakerFilters.innerHTML = "";
-  if (counts.size < 2) {
+  const needsReview = currentSubtitleSegments.filter(seg => seg.translationReview).length;
+  if (counts.size < 2 && !needsReview && subtitleSpeakerFilter !== "review") {
     return;
   }
   const makeChip = (value, label, colorHex = "") => {
@@ -8438,6 +8450,10 @@ function renderSubtitleSpeakerFilters() {
     return btn;
   };
   subtitleSpeakerFilters.append(makeChip("all", `\u5168\u90e8 ${currentSubtitleSegments.length}`));
+  if (needsReview || subtitleSpeakerFilter === "review") {
+    subtitleSpeakerFilters.append(makeChip("review", "待复核 " + needsReview, "#e9ad38"));
+  }
+  if (counts.size < 2) return;
   const topSpeakers = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
   for (const [spk, cnt] of topSpeakers) {
     subtitleSpeakerFilters.append(makeChip(String(spk), `\u8bf4\u8bdd\u4eba ${spk} (${cnt})`, getSpeakerHexColor(spk)));
@@ -8455,7 +8471,8 @@ function renderSubtitleTableFromCurrentSegments() {
   if (query || speakerFilter !== "all") {
     const indices = [];
     currentSubtitleSegments.forEach((segment, index) => {
-      if (speakerFilter !== "all" && String(segment.speaker) !== speakerFilter) return;
+      if (speakerFilter === "review" ? !segment.translationReview :
+          speakerFilter !== "all" && String(segment.speaker) !== speakerFilter) return;
       if (query) {
         const hay = `${segment.id || ""} ${segment.sourceText || ""} ${segment.translatedText || ""}`;
         if (!hay.toLowerCase().includes(query)) return;

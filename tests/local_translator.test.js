@@ -179,6 +179,190 @@ test("cues the model left out are retried; what came back is kept", async () => 
   assert.doesNotMatch(requests[1].payload.messages[0].content, /"13"/);
 });
 
+test("an embedded run of cue keys never becomes a subtitle or a partial translation", async t => {
+  const batch = Array.from({ length: 10 }, (_, i) =>
+    cue(91 + i, "00:00:01,000", "00:00:02,000", "Sample sentence " + i + "."));
+  const leaked = "译文，" + batch.slice(3).map(row => '」「' + row.id + '」「后文。').join("");
+  const malformed = '{"91":"第一句。","92":"第二句。","93":"' + leaked + '」}';
+  const calls = [];
+  const { fake, baseUrl } = await startFakeModel((prompt, count) => {
+    const ids = Object.keys(JSON.parse(prompt.split("# 数据输入\n").at(-1)));
+    calls.push(ids);
+    if (count === 1) return malformed;
+    return JSON.stringify(Object.fromEntries(ids.map(id => [id, "译文" + id])));
+  });
+  t.after(() => fake.close());
+  const progressPath = path.join(APP_DATA_DIR, "cue-keys-progress.json");
+  const memoryPath = path.join(APP_DATA_DIR, "cue-keys-memory.json");
+  const result = await server.translateWithProvider(batch, "zh-CN", localConfig(baseUrl), "mixed-cues", { progressPath, memoryPath });
+  assert.deepEqual(result.map(row => row.translatedText), ["第一句。", "第二句。", ...batch.slice(2).map(r => "译文" + r.id)]);
+  assert.deepEqual(calls, [batch.map(r => String(r.id)), batch.slice(2).map(r => String(r.id))]);
+  for (const file of [progressPath, memoryPath]) assert.doesNotMatch(fs.readFileSync(file, "utf8"), /」「94/);
+  const log = fs.readFileSync(path.join(APP_DATA_DIR, "logs", "task-mixed-cues.log"), "utf8");
+  assert.match(log, /第 93 条返回格式异常/);
+  assert.doesNotMatch(log, /后文/);
+});
+
+test("persistent invalid local replies keep the original cue instead of saving a leaked ID", async t => {
+  const { fake, baseUrl } = await startFakeModel(() => JSON.stringify({ 41: "总共42本书。」「４２」「别的句子。" }));
+  t.after(() => fake.close());
+  const source = cue(41, "00:00:01,000", "00:00:02,000", "I have 42 books.");
+  const [row] = await server.translateWithProvider([source], "zh-CN", localConfig(baseUrl));
+  assert.equal(row.translationFallback, true);
+  assert.equal(row.translatedText, source.sourceText);
+});
+
+test("well-formed JSON with mixed cue text is retried before splitting grouped cues", async t => {
+  const calls = [];
+  const { fake, baseUrl } = await startFakeModel((prompt, count) => {
+    const ids = Object.keys(JSON.parse(prompt.split("# 数据输入\n").at(-1)));
+    calls.push(ids);
+    if (count === 1) return JSON.stringify({ 13: "前文 ||| 后文」「15」「错位。", 15: "不是我。" });
+    return JSON.stringify({ 13: "前文", 14: "后文。" });
+  });
+  t.after(() => fake.close());
+  const rows = await server.translateWithProvider(SAMPLE_CUES.slice(0,3), "zh-CN", localConfig(baseUrl));
+  assert.deepEqual(rows.map(row => row.translatedText), ["前文", "后文。", "不是我。"]);
+  assert.deepEqual(calls, [["13", "15"], ["13", "14"]]);
+});
+
+test("resume and translation memory ignore stale embedded cue keys but preserve numeric dialogue", async t => {
+  const rows = [
+    cue(7, "00:00:00,000", "00:00:01,000", "First."),
+    cue(8, "00:00:01,000", "00:00:02,000", "Second."),
+    cue(9, "00:00:02,000", "00:00:03,000", "Third."),
+    cue(10, "00:00:03,000", "00:00:04,000", "Read 「A」「12」「C」.")
+  ];
+  const progressPath = path.join(APP_DATA_DIR, "stale-cue-keys.json");
+  const memoryPath = path.join(APP_DATA_DIR, "stale-cue-keys-memory.json");
+  const contaminated = "第一句。」 「8」 「不应该在这里。";
+  fs.writeFileSync(progressPath, JSON.stringify([{ ...rows[0], translatedText: contaminated },
+    { ...rows[2], translatedText: "第「94」号，时间是 10:30。" }]));
+  const memory = { entries: {} };
+  assert.equal(server.recordTranslationMemoryEntries(memory, [{ ...rows[0], translatedText: contaminated }], "zh-CN"), 0);
+  server.recordTranslationMemoryEntries(memory, [{ ...rows[1], translatedText: "原值。" },
+    { ...rows[3], translatedText: "读「A」「12」「C」。" }], "zh-CN");
+  Object.values(memory.entries).find(entry => entry.translatedText === "原值。").translatedText = '第二句。” “9” “错位。';
+  server.saveTranslationMemory(memoryPath, memory);
+  const { fake, requests, baseUrl } = await startFakeModel(() => JSON.stringify({7:"第一句。",8:"第二句。"}));
+  t.after(() => fake.close());
+  const result = await server.translateWithProvider(rows, "zh-CN", localConfig(baseUrl), "", { progressPath, memoryPath });
+  assert.equal(requests.length, 1);
+  assert.deepEqual(result.map(r=>r.translatedText), ["第一句。","第二句。","第「94」号，时间是 10:30。","读「A」「12」「C」。"]);
+});
+
+test("local context crosses batch boundaries but stops at scene gaps and never adds answer keys", async t => {
+  const rows = [
+    cue(1,"00:00:01,000","00:00:02,000","前の場面。"),
+    {...cue(2,"00:00:10,000","00:00:11,000","到着しましたか？"),speaker:0},
+    {...cue(3,"00:00:11,000","00:00:12,000","まだです。"),speaker:1},
+    cue(4,"00:00:13,000","00:00:14,000","待ちます。")
+  ];
+  const { fake, requests, baseUrl } = await startFakeModel(prompt => {
+    const key = Object.keys(JSON.parse(prompt.split("# 数据输入\n").at(-1)))[0];
+    return JSON.stringify({[key]:"测试译文"});
+  });
+  t.after(() => fake.close());
+  await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl,{batchSize:1}));
+  const prompt = requests.map(r => r.payload.messages[0].content).find(s => s.includes('"3":'));
+  assert.match(prompt,/说话人0「到着しましたか？」/);
+  assert.match(prompt,/后文.*待ちます/);
+  assert.match(prompt,/说话人1/);
+  assert.doesNotMatch(prompt,/前の場面/);
+  assert.deepEqual(JSON.parse(prompt.split("# 数据输入\n").at(-1)),{3:"まだです。"});
+});
+
+test("recurring names use a language-specific cache and explicit aliases override auto translations", async t => {
+  const rows = [{sourceText:"沢村さんですか。"}, {sourceText:"沢村先生は来ますか。"}];
+  const { fake, requests, baseUrl } = await startFakeModel((prompt,n) => JSON.stringify({1:n===1?"泽村":"Sawamura"}));
+  t.after(() => fake.close());
+  const config = localConfig(baseUrl);
+  const terms = await server.extractGlossaryTerms(rows,config,"",{jobId:"names"});
+  assert.deepEqual(terms,[{source:"沢村",target:"泽村"}]);
+  assert.deepEqual(await server.extractGlossaryTerms(rows,config,"",{jobId:"names"}),terms);
+  assert.equal(requests.length,1);
+  const en = await server.extractGlossaryTerms(rows,{...config,targetLanguage:"en"},"",{jobId:"names"});
+  assert.equal(en[0].target,"Sawamura");
+  const glossary = server.mergeGlossaryWithAutoTerms("沢村 | サワムラ = 澤村", terms);
+  const prompt = server.buildLocalTranslatorPrompt({1:"サワムラの家です。"},"zh-CN",glossary);
+  assert.match(prompt,/サワムラ 翻译成 澤村/);
+  assert.doesNotMatch(prompt,/泽村/);
+});
+
+test("review retries only bad translations, retains unresolved flags on save and excludes them from memory", async t => {
+  const rows = [
+    cue(1,"00:00:01,000","00:00:02,000","おはよう。"),
+    cue(2,"00:00:02,000","00:00:03,000","ありがとう。"),
+    cue(3,"00:00:03,000","00:00:04,000","沢村さん。"),
+    cue(4,"00:00:04,000","00:00:05,000","東京")
+  ];
+  const memoryPath = path.join(APP_DATA_DIR,"review-memory.json");
+  const progressPath = path.join(APP_DATA_DIR,"review-progress.json");
+  const { fake, requests, baseUrl } = await startFakeModel((prompt,n) => JSON.stringify(
+    n===1 ? {1:"早安。",2:"ありがとう。",3:"泽存先生。",4:"东京"} :
+    n===2 ? {2:"谢谢。"} : {3:"泽存先生。"}));
+  t.after(() => fake.close());
+  const result = await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl,{glossary:"沢村 = 泽村"}),"",{memoryPath,progressPath});
+  const prompts = requests.map(r => r.payload.messages[0].content);
+  assert.deepEqual(prompts.map(s => Object.keys(JSON.parse(s.split("# 数据输入\n").at(-1)))), [["1","2","3","4"],["2"],["3"]]);
+  assert.match(prompts[1],/残留原文/);
+  assert.equal(result[1].translatedText,"谢谢。");
+  assert.deepEqual(result.filter(r=>r.translationReview).map(r=>r.id),[3]);
+  assert.match(server.normalizeEditedSegments(result)[2].translationReview,/术语/);
+  assert.equal(Object.values(JSON.parse(fs.readFileSync(memoryPath)).entries).length,3);
+  const resumed = await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl,{glossary:"沢村 = 泽村"}),"",{progressPath});
+  assert.equal(requests.length,4);
+  assert.equal(resumed[2].translationReview,result[2].translationReview);
+});
+
+test("context review checks added first-person subjects and respects explicit subjects and speaker changes", async t => {
+  const rows = [
+    {...cue(1,"00:00:00,000","00:00:01,000","旅行したいんでしょ？"),speaker:1},
+    {...cue(2,"00:00:01,000","00:00:02,000","北海道に行きたい。"),speaker:1},
+    {...cue(3,"00:00:02,000","00:00:03,000","私も行きたい。"),speaker:1},
+    {...cue(4,"00:00:03,000","00:00:04,000","沖縄に行きたい。"),speaker:2}
+  ];
+  const {fake,requests,baseUrl} = await startFakeModel((prompt,n)=>n===1 ? JSON.stringify(
+    {1:"你想去旅行，对吧？",2:"我想去北海道。",3:"我也想去。",4:"我想去冲绳。"}) : "说话人1「你想旅行吗？ ||| 你想去北海道。」");
+  t.after(()=>fake.close());
+  const result = await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl));
+  assert.equal(requests.length,2);
+  assert.match(requests[1].payload.messages[0].content,/你想去旅行/);
+  assert.match(requests[1].payload.messages[0].content,/人称与前文/);
+  assert.match(requests[1].payload.messages[0].content,/旅行したいんでしょ？ \|\|\| 北海道に行きたい。/);
+  assert.equal(result[0].translatedText,"你想去旅行，对吧？");
+  assert.equal(result[1].translatedText,"你想去北海道。");
+  assert.equal(result[3].translatedText,"我想去冲绳。");
+  assert.ok(result.every(r => !r.translationReview));
+});
+
+test("review cannot splice a neighbouring cue into a subtitle if the model loses the separator", async t => {
+  const rows = [
+    {...cue(1,"00:00:00,000","00:00:01,000","本人も来る。"),speaker:0},
+    {...cue(2,"00:00:01,000","00:00:02,000","待ってください。"),speaker:0}
+  ];
+  const {fake,requests,baseUrl} = await startFakeModel((_,n)=>JSON.stringify(n===1
+    ? {1:"我也会来。",2:"请等待。"} : {1:"他也会来，请等待。"}));
+  t.after(()=>fake.close());
+  const result = await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl));
+  assert.equal(requests.length,2);
+  assert.match(requests[1].payload.messages[0].content,/本人 翻译成 当事人/);
+  assert.equal(result[0].translatedText,"我也会来。");
+  assert.match(result[0].translationReview,/第三人称/);
+  assert.equal(result[1].translatedText,"请等待。");
+});
+
+test("review allows shared names, abbreviations, numbers and explicitly preserved terms", () => {
+  const { translationIssue } = require("../electron/translation-review.js");
+  const issue = (src,dst,terms) => translationIssue(src,dst,"zh-CN",terms);
+  for (const word of ["OpenAI","2026","京都","OK"]) assert.equal(issue(word,word),"");
+  assert.equal(issue("カナ","カナ",[{source:"カナ",target:"カナ"}]),"");
+  assert.match(issue("ありがとう","谢谢ございます"), /原文/);
+  assert.match(issue("I cannot wait.","I cannot wait."), /未翻译/);
+  assert.match(issue("はじめまして","好".repeat(150)), /长度/);
+  assert.match(issue("とても長い文章を全部書いたのに何もありません","无"), /漏译/);
+});
+
 test("a local translation model skips the steps it cannot do; cloud models keep them", () => {
   const local = server.normalizeLlmConfig({ provider: "local", model: "hy-mt2-7b" });
   assert.equal(server.isLocalTranslationModel(local), true);

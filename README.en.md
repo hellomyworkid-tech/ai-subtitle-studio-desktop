@@ -16,11 +16,11 @@
 
 **Development version 0.1.0**　Source is available under [GPL-3.0-only](LICENSE). See the [third-party notices](NOTICE.md) and [privacy guide](PRIVACY.md).
 
-**[Download the Windows x64 installer](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.4/AI-Subtitle-Studio-0.1.0-Cohere-GPU-x64.exe)** · 0.1.0 Beta 4 · [Release notes and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.4)
+**[Download the Windows x64 installer](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.5/AI-Subtitle-Studio-0.1.0-Translation-Review-x64.exe)** · 0.1.0 Beta 5 · [Release notes and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.5)
 
-Beta 4 adds device selection for Cohere and fixes two issues that could prevent local translation models from downloading or their runtime from unpacking on Windows.
+Beta 5 uses nearby dialogue and speaker labels to guide local translation. You can map different spellings of a name to one translation. The app retries questionable lines and flags unresolved ones for review. This release also improves short replies at speaker changes and prevents exported subtitles from running past the end of a video.
 
-This installer is unsigned. Upgrading from Beta 1, 2 or 3 preserves models, runtimes and settings. The app automatically uses saved credentials on demand under the same Windows account.
+This installer is unsigned. Upgrading from Beta 1 through Beta 4 preserves models, runtimes and settings. The app automatically uses saved credentials on demand under the same Windows account.
 
 Let any installation in progress finish, then quit the app, including the tray instance. Run the new installer with the same destination and user scope. **Do not uninstall the previous version first.** A standalone uninstall removes the installation folder, including `data`.
 

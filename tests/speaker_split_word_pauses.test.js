@@ -148,6 +148,25 @@ test("cohere-crispasr splits cleanly at a real word pause near a turn boundary",
   assert.deepEqual(result.map((part) => part.speaker), [8, 5]);
 });
 
+test("short replies need both speaker edges and a word pause, and keep their own word evidence", () => {
+  const words = [
+    { text: "先", start: 0, end: 0.2 },
+    { text: "出発します", start: 1, end: 1.72, probability: 0.9 },
+    { text: "どうぞ", start: 1.96, end: 2.52, probability: 0.2 }
+  ];
+  const speakerTurns = [{ speaker: 0, start: 0.98, end: 1.53 }, { speaker: 2, start: 1.94, end: 2.48 }];
+  const segment = { id: 3, start: 1, end: 2.52, sourceText: "出発しますどうぞ", lowConfidence: true };
+  const sidecar = { engine: "cohere-crispasr", words, speakerTurns };
+  const parts = splitSegmentsAtSpeakerTurns([segment], sidecar);
+  assert.deepEqual(parts.map(p => [p.sourceText,p.speaker,p.start,p.end,p.wordStart,p.wordEnd]),
+    [["出発します",0,1,1.72,1,2],["どうぞ",2,1.96,2.52,2,3]]);
+  assert.deepEqual(parts.map(p => p.words[0].startMs), [1000,1960]);
+  assert.deepEqual(parts.map(p => !!p.lowConfidence), [false,true]);
+  assert.equal(splitSegmentsAtSpeakerTurns([segment], { ...sidecar, speakerTurns: [speakerTurns[0],{...speakerTurns[1],speaker:0}] }).length, 1);
+  assert.equal(splitSegmentsAtSpeakerTurns([segment], { ...sidecar, speakerTurns: [speakerTurns[0],{...speakerTurns[1],start:1.3}] }).length, 1);
+  assert.equal(splitSegmentsAtSpeakerTurns([segment], { ...sidecar, words:[words[1],{...words[2],start:1.8}] }).length, 1);
+});
+
 test("a turn ending mid-cue whose next speaker starts after the cue ends does not split", () => {
   // Even without word timestamps (e.g. XXL), spk10 starting 17s later in the
   // next scene is not a second speaker inside [435.84, 438.96].
