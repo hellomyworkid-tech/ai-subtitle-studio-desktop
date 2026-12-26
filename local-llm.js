@@ -6,6 +6,7 @@
 // path talks to it. One server runs at a time; it stops after a idle period
 // and when the app exits.
 const { childEnvironment } = require("./electron/privacy");
+const resources = require("./electron/model-resources");
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -93,7 +94,6 @@ const LOCAL_LLM_MODELS = [
 
 const DEFAULT_IDLE_MS = 10 * 60 * 1000;
 const SERVER_START_TIMEOUT_MS = 3 * 60 * 1000;
-const DEFAULT_PARALLEL = 4;
 const GITHUB_MIRROR_PREFIXES = ["", "https://ghproxy.net/", "https://gh-proxy.com/"];
 
 function platformKey(platform = process.platform, arch = process.arch) {
@@ -296,6 +296,7 @@ function deleteLocalLlmModel({ dataDir, modelId }) {
   if (!model) {
     throw new Error(`未知的本地模型：${modelId}`);
   }
+  if (modelBusy(modelId)) throw Object.assign(new Error("本地模型正在使用，无法删除。"), { statusCode: 409 });
   if (serverState.child && serverState.modelId === modelId) {
     stopLocalLlmServer();
   }
@@ -313,10 +314,110 @@ const serverState = {
   apiKey: "",
   parallel: 0,
   starting: null,
+  stopVersion: 0,
+  cpuFallback: false,
+  speed: null,
+  telemetry: null,
   lastUsedAt: 0,
   idleTimer: null,
   killTree: null
 };
+
+// Hold a lease across the whole task, including glossary, batch gaps and review.
+// The server may be resident and idle between tasks without holding a lease.
+let leasedModel = "";
+let leases = 0;
+let activeRequests = 0;
+const waiters = [];
+let lastRun = null;
+
+function modelBusy(modelId) {
+  if (modelId && leasedModel && modelId !== leasedModel && modelId !== serverState.modelId) return false;
+  return Boolean(serverState.starting || leases || activeRequests || waiters.length);
+}
+
+function holdModel(modelId) {
+  if (leasedModel && leasedModel !== modelId) {
+    throw Object.assign(new Error("本地模型正在执行任务，请等任务结束后再切换模型。"), { statusCode: 409 });
+  }
+  leasedModel = modelId;
+  leases++;
+  return () => {
+    if (--leases === 0) leasedModel = "";
+    touchLocalLlmServer();
+  };
+}
+
+function unloadModel(modelId) {
+  if (modelBusy()) throw Object.assign(new Error("模型正在加载或执行任务，暂时无法卸载。"), { statusCode: 409 });
+  if (!modelId || modelId !== serverState.modelId || !isServerAlive()) {
+    throw Object.assign(new Error("模型状态已变化，请刷新后再试。"), { statusCode: 409 });
+  }
+  return stopLocalLlmServer();
+}
+
+function refreshLimit(available) {
+  return Math.min(serverState.parallel, resources.parallelLimit(available));
+}
+
+// The loaded server has a fixed slot count. Throttle only new requests,
+// including requests from other tasks. Never interrupt a running generation.
+async function runRequest(config, request, cancelled) {
+  if (!isServerAlive() || config.baseUrl !== serverInfo().baseUrl) return request();
+  const child = serverState.child;
+  while (true) {
+    const { available } = await resources.memory();
+    if (cancelled?.()) throw new Error("Translation was cancelled.");
+    if (serverState.child !== child || !isServerAlive()) throw new Error("本地模型已停止。");
+    if (activeRequests < refreshLimit(available)) break;
+    await new Promise(resolve => waiters.push(resolve));
+  }
+  activeRequests++;
+  touchLocalLlmServer();
+  try {
+    const result = await request();
+    const speed = Number(result?.timings?.predicted_per_second);
+    if (serverState.child === child && speed > 0 && Number.isFinite(speed)) {
+      serverState.speed = speed;
+    }
+    return result;
+  } finally {
+    activeRequests--;
+    touchLocalLlmServer();
+    for (const resume of waiters.splice(0)) resume();
+  }
+}
+
+async function modelStatus() {
+  const mem = await resources.memory();
+  const child = serverState.child;
+  const rss = child ? await resources.residentBytes(child.pid) : null;
+  const running = isServerAlive();
+  const model = getLocalLlmModel(serverState.modelId || leasedModel);
+  return {
+    state: serverState.starting ? "loading" : !running ? "idle" : modelBusy() ? "busy" : "ready",
+    ...(model && (running || serverState.starting) ? {
+      name: model.label.split("（")[0], id: model.id, weights: model.bytes,
+      rss: serverState.child === child ? rss : null,
+      ...(running && !serverState.starting ? {
+        ...serverState.telemetry, speed: serverState.speed,
+        cpuFallback: serverState.cpuFallback, slots: serverState.parallel,
+        limit: refreshLimit(mem.available), activeRequests, lastUsedAt: serverState.lastUsedAt
+      } : {})
+    } : {}),
+    recent: lastRun
+  };
+}
+
+function rememberServer() {
+  if (serverState.telemetry) {
+    lastRun = { name: getLocalLlmModel(serverState.modelId)?.label.split("（")[0],
+      device: serverState.telemetry.device, cpuFallback: serverState.cpuFallback,
+      speed: serverState.speed, finishedAt: Date.now() };
+  }
+  serverState.telemetry = null;
+  serverState.speed = null;
+}
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -341,7 +442,7 @@ function buildServerArgs(model, modelPath, port, parallel) {
     "-c", String(contextTokens),
     "-np", String(parallel),
     "-kvu",
-    "--no-webui",
+    "--no-webui", "--verbosity", "4",
     ...(model.reasoning === false ? ["--reasoning", "off"] : [])
   ];
 }
@@ -351,7 +452,8 @@ function serverInfo() {
     baseUrl: `http://127.0.0.1:${serverState.port}/v1`,
     apiKey: serverState.apiKey,
     modelId: serverState.modelId,
-    parallel: serverState.parallel
+    parallel: serverState.parallel,
+    cpuFallback: serverState.cpuFallback
   };
 }
 
@@ -371,9 +473,18 @@ function tailFile(file, lines = 8) {
   }
 }
 
+// Only retry a failed Metal initialization. A model error, cancellation,
+// timeout or a generic mention of Metal is not evidence of device failure.
+function failedMetalInit(logPath) {
+  return /\bggml_(?:metal_init|backend_metal_device_init_backend):\s*(?:error:\s*)?failed to (?:create command queue|allocate context)\b/i.test(tailFile(logPath, 48));
+}
+
 async function waitForHealth(port, child, logPath, { timeoutMs = SERVER_START_TIMEOUT_MS, fetchImpl = fetch } = {}) {
+  let spawnError;
+  child.once("error", error => { spawnError = error; });
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (spawnError) throw spawnError;
     if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(`本地模型启动失败（llama-server 已退出）。\n${tailFile(logPath)}`);
     }
@@ -390,7 +501,7 @@ async function waitForHealth(port, child, logPath, { timeoutMs = SERVER_START_TI
 
 // Starts (or reuses) llama-server for `modelId`. Concurrent callers share one
 // start; switching models stops the old server first.
-async function ensureLocalLlmServer({ dataDir, logDir, modelId, log, parallel = DEFAULT_PARALLEL, spawn = childProcess.spawn, killTree, idleMs = DEFAULT_IDLE_MS }) {
+async function ensureLocalLlmServer({ dataDir, logDir, modelId, log, parallel, spawn = childProcess.spawn, killTree, idleMs = DEFAULT_IDLE_MS, platform = process.platform }) {
   if (killTree) {
     serverState.killTree = killTree;
   }
@@ -415,34 +526,61 @@ async function ensureLocalLlmServer({ dataDir, logDir, modelId, log, parallel = 
   }
   serverState.starting = (async () => {
     stopLocalLlmServer();
-    const port = await getFreePort();
-    const apiKey = crypto.randomBytes(16).toString("hex");
+    const version = serverState.stopVersion;
+    const { available } = await resources.memory();
+    parallel ??= resources.parallelLimit(available, model.bytes);
+    log?.(`本地翻译并发上限 ${parallel} 路，启动前可用内存约 ${(available / 1024 ** 3).toFixed(1)} GiB。`);
     fs.mkdirSync(logDir, { recursive: true });
-    const logPath = path.join(logDir, "llama-server.log");
-    const logFd = fs.openSync(logPath, "w");
     log?.(`启动本地模型 ${model.label}（llama.cpp ${LLAMA_CPP_BUILD}）……`);
     const startedAt = Date.now();
-    const child = spawn(binary, buildServerArgs(model, modelPath, port, parallel), {
-      cwd: path.dirname(binary),
-      env: { ...childEnvironment(), LLAMA_API_KEY: apiKey },
-      stdio: ["ignore", logFd, logFd],
-      windowsHide: true,
-      detached: process.platform !== "win32"
-    });
-    fs.closeSync(logFd);
-    Object.assign(serverState, { child, modelId, port, apiKey, parallel });
-    child.on("exit", () => {
-      if (serverState.child === child) {
-        Object.assign(serverState, { child: null, modelId: "", port: 0 });
+    for (const cpuOnly of [false, true]) {
+      const port = await getFreePort();
+      if (version !== serverState.stopVersion) throw new Error("本地模型启动已取消。");
+      const apiKey = crypto.randomBytes(16).toString("hex");
+      const args = buildServerArgs(model, modelPath, port, parallel);
+      if (cpuOnly) args.push("--device", "none", "-ngl", "0", "-nkvo", "--fit", "off");
+      const logPath = path.join(logDir, cpuOnly ? "llama-server-cpu.log" : "llama-server.log");
+      const logFd = fs.openSync(logPath, "w");
+      let child;
+      try {
+        child = spawn(binary, args, {
+          cwd: path.dirname(binary),
+          env: { ...childEnvironment(), LLAMA_API_KEY: apiKey },
+          stdio: ["ignore", logFd, logFd],
+          windowsHide: true,
+          detached: process.platform !== "win32"
+        });
+      } finally {
+        fs.closeSync(logFd);
       }
-    });
-    try {
-      await waitForHealth(port, child, logPath);
-    } catch (error) {
-      stopLocalLlmServer();
-      throw error;
+      Object.assign(serverState, { child, modelId, port, apiKey, parallel, cpuFallback: cpuOnly });
+      child.on("exit", () => {
+        if (serverState.child === child) {
+          rememberServer();
+          Object.assign(serverState, { child: null, modelId: "", port: 0, cpuFallback: false });
+        }
+      });
+      try {
+        await waitForHealth(port, child, logPath);
+        if (version !== serverState.stopVersion || !isServerAlive()) throw new Error("本地模型启动已停止。");
+        serverState.telemetry = resources.llamaStartup(logPath, cpuOnly);
+        log?.(`本地推理设备 · ${serverState.telemetry.device || "引擎未报告"}`);
+        break;
+      } catch (error) {
+        if (!cpuOnly && platform === "darwin" && version === serverState.stopVersion &&
+            child.exitCode > 0 && failedMetalInit(logPath)) {
+          log?.("本地翻译模型的 Metal 初始化失败，正在改用 CPU 重试。");
+          continue;
+        }
+        const stopped = version !== serverState.stopVersion;
+        stopLocalLlmServer();
+        if (cpuOnly && !stopped) {
+          throw new Error(`Metal 初始化失败，切换到 CPU 后仍无法启动。\n${error.message}`, { cause: error });
+        }
+        throw error;
+      }
     }
-    log?.(`本地模型已就绪（${((Date.now() - startedAt) / 1000).toFixed(1)} 秒，${parallel} 路并行）。`);
+    log?.(`本地模型已就绪（${serverState.cpuFallback ? "CPU，" : ""}${((Date.now() - startedAt) / 1000).toFixed(1)} 秒，${parallel} 路并行）。`);
     touchLocalLlmServer();
     scheduleIdleStop(idleMs);
   })();
@@ -457,7 +595,7 @@ async function ensureLocalLlmServer({ dataDir, logDir, modelId, log, parallel = 
 function scheduleIdleStop(idleMs) {
   clearInterval(serverState.idleTimer);
   serverState.idleTimer = setInterval(() => {
-    if (isServerAlive() && Date.now() - serverState.lastUsedAt > idleMs) {
+    if (!modelBusy() && isServerAlive() && Date.now() - serverState.lastUsedAt > idleMs) {
       stopLocalLlmServer();
     }
   }, Math.min(idleMs, 30 * 1000));
@@ -468,6 +606,9 @@ function scheduleIdleStop(idleMs) {
 // server (which has no state to save) is killed outright; otherwise it may
 // outlive the app holding gigabytes of memory.
 function stopLocalLlmServer({ force = false } = {}) {
+  rememberServer();
+  serverState.stopVersion++;
+  serverState.cpuFallback = false;
   clearInterval(serverState.idleTimer);
   serverState.idleTimer = null;
   const child = serverState.child;
@@ -538,6 +679,7 @@ module.exports = {
   deleteLocalLlmModel,
   buildServerArgs,
   ensureLocalLlmServer,
+  holdModel, runRequest, unloadModel, modelStatus,
   stopLocalLlmServer,
   touchLocalLlmServer,
   localLlmServerStatus,

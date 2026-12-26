@@ -382,6 +382,14 @@ test("Cohere displays the preferred local GPU, keeps its own choice and handles 
   await sandbox.refreshCohereAsrStatus();
   assert.match(note.textContent, /GPU 加速已就绪.*Radeon RX 7800 XT/);
   assert.equal(option.disabled, false);
+  status.runtime.devices = [{ backend: "metal", index: 0, name: "Apple Silicon Metal GPU" }];
+  status.runtime.preferredBackend = "metal";
+  await sandbox.refreshCohereAsrStatus();
+  assert.match(note.textContent, /优先尝试 Metal/);
+  assert.doesNotMatch(note.textContent, /已就绪/);
+  device.value = "gpu";
+  page.listeners("#cohereDevice").change[0]();
+  assert.match(note.textContent, /检查 Metal.*无法加速时停止/);
   device.value = "cpu";
   page.listeners("#cohereDevice").change[0]();
   assert.equal(settings().device, "cpu");
@@ -1895,4 +1903,45 @@ test("legal notices load on demand from local files and stay plain text", async 
     assert.equal(block.querySelector("pre").innerHTML, "");
   }
   assert.equal(requests.length, 5);
+});
+
+test("resource drawer shows actual backend and rates, protects running work and distinguishes released models", async () => {
+  const status = {
+    memory: { available: 5 * 1024 ** 3, total: 16 * 1024 ** 3, estimated: true },
+    translation: { id: "hy-mt2-1.8b", name: "Hy-MT2", state: "busy", device: "CPU", cpuFallback: true,
+      limit: 2, slots: 4, activeRequests: 1, speed: 50.7, bufferBytes: 2 * 1024 ** 3 },
+    recognition: { active: [{ name: "Cohere <img>", device: "Metal", rss: 128 * 1024 ** 2 }] }
+  };
+  const { page, sandbox } = startPage({ responses: { "/api/model-resources": status } });
+  await settle();
+  page.listeners("#footerGpuSummary").click[0]();
+  await settle();
+  assert.match(page.element("#footerGpuSummary").textContent, /Metal.*CPU 回退.*2 路/);
+  const translate = page.element("#translationResources");
+  assert.match(translate.innerHTML, /50.7 token\/s/);
+  assert.match(translate.innerHTML, /引擎缓冲区合计/);
+  assert.match(page.element("#resourceMemory").textContent, /估计可用 5.0 GiB/);
+  assert.match(page.element("#recognitionResources").innerHTML, /&lt;img&gt;.*128 MiB/);
+  const button = page.element("#unloadLocalModelButton");
+  assert.equal(button.disabled, true);
+  status.translation.state = "ready";
+  status.translation.activeRequests = 0;
+  status.recognition = { active: [], recent: { name: "Cohere", device: "CPU", speed: 9, finishedAt: Date.now() } };
+  await sandbox.refreshModelResources();
+  assert.equal(button.disabled, false);
+  assert.match(page.element("#recognitionResources").innerHTML, /上次运行.*9.0 倍实时/);
+  const requests = [];
+  sandbox.fetch = async (url, init) => {
+    if (url === "/api/local-llm/unload") {
+      requests.push(JSON.parse(init.body));
+      status.translation = { state: "idle" };
+    }
+    return { ok: true, json: async () => status };
+  };
+  await page.listeners("#unloadLocalModelButton").click[0]();
+  await settle();
+  assert.deepEqual(requests, [{ modelId: "hy-mt2-1.8b" }]);
+  assert.equal(button.disabled, true);
+  assert.equal(page.element("#translationState").textContent, "未加载");
+  assert.match(page.element("#resourceMessage").textContent, /已保留/);
 });

@@ -370,6 +370,9 @@ def main():
         return 42
 
     log("FunASR: model ready, transcribing")
+    if os.environ.get("SUBTITLE_MODEL_METRICS") == "1":
+        print(json.dumps({"event": "model-device", "device": args.device, "duration": total_ms / 1000}),
+              file=sys.stderr, flush=True)
     generate_kwargs = {"input": args.audio, "batch_size_s": 300, "disable_pbar": True}
     if args.hotwords.strip():
         generate_kwargs["hotword"] = args.hotwords.strip()

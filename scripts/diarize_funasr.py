@@ -14,6 +14,7 @@ Contract with server.js:
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -262,6 +263,8 @@ def main() -> int:
             diarization = pipeline(Tasks.speaker_diarization, model=args.model, device=args.device)
     except Exception as exc:
         return emit_error(f"Failed to load diarization model: {exc}", 42)
+    if os.environ.get("SUBTITLE_MODEL_METRICS") == "1":
+        report_progress({"event": "model-device", "device": args.device})
     progress = attach_progress(diarization)
 
     try:

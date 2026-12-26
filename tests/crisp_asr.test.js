@@ -393,7 +393,7 @@ test("runCrispAsrTranscribe on darwin: honors cpu with -ng, falls back from Meta
     writeSyntheticWav(wavPath, [{ durationS: 2, amplitude: 0.25 }]);
 
     const { EventEmitter } = require("node:events");
-    const makeFakeSpawn = ({ failMetal = false } = {}) => {
+    const makeFakeSpawn = ({ failMetal = false, diagnostics = [] } = {}) => {
       const calls = [];
       const spawn = (_binary, args, spawnOpts) => {
         calls.push({ args, spawnOpts });
@@ -402,6 +402,8 @@ test("runCrispAsrTranscribe on darwin: honors cpu with -ng, falls back from Meta
         child.stderr = new EventEmitter();
         setImmediate(() => {
           const isCpu = args.includes("-ng");
+          child.kill = signal => { calls.at(-1).killed = signal; };
+          for (const line of diagnostics) child.stderr.emit("data", Buffer.from(line));
           if (failMetal && !isCpu) {
             child.stderr.emit("data", Buffer.from("ggml_metal: command buffer failed\n"));
             child.emit("close", 1, null);
@@ -480,6 +482,36 @@ test("runCrispAsrTranscribe on darwin: honors cpu with -ng, falls back from Meta
     }), /GPU 识别失败/);
     assert.equal(forced.calls.length, 1);
     assert.ok(forced.calls[0].args.includes("metal"));
+
+    // v0.8.57 can log a CPU backend and still write valid JSON and exit 0.
+    // Fragment the verdict, then push it past the diagnostic tail buffer.
+    const diagnostics = ["cohere_v2: encoder 48 x d=1280, decoder 8 x d=1024, backend C", "PU\r\n", "x".repeat(18000) + "\n"];
+    const run = (device, harness) => crispAsr.runCrispAsrTranscribe({
+      dataDir: dir, audioPath: wavPath, modelId: model.id, device, language: "ja",
+      transcriptPath: path.join(dir, "report.srt"), transcriptJsonPath: path.join(dir, "report.json"),
+      spawn: harness.spawn, platform: "darwin"
+    });
+    const implicit = makeFakeSpawn({ diagnostics });
+    const report = await run("auto", implicit);
+    assert.equal(implicit.calls.length, 1);
+    assert.equal(implicit.calls[0].killed, undefined);
+    assert.equal(report.backend, "cpu");
+    assert.match(report.deviceLabel, /CPU/);
+    assert.match(report.warning, /回退到 CPU/);
+    const sidecar = path.join(dir, "report.json");
+    assert.equal(JSON.parse(fs.readFileSync(sidecar)).backend, "cpu");
+    const strict = makeFakeSpawn({ diagnostics });
+    fs.writeFileSync(sidecar, "preserve prior transcript");
+    await assert.rejects(run("gpu", strict), /实际使用了 CPU/);
+    assert.equal(strict.calls.length, 1);
+    assert.equal(strict.calls[0].killed, "SIGTERM");
+    assert.equal(fs.readFileSync(sidecar, "utf8"), "preserve prior transcript");
+    const metal = makeFakeSpawn({ diagnostics: [
+      "cohere_v2: extra buffer type 'CPU_REPACK'\ncohere_v2: options: cpu_blas=1\n",
+      "cohere_v2: encoder 48 x d=1280, decoder 8 x d=1024, backend MTL0\n"
+    ] });
+    assert.equal((await run("gpu", metal)).backend, "metal");
+    assert.equal(metal.calls[0].killed, undefined);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

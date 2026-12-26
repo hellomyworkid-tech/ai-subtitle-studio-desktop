@@ -219,6 +219,8 @@ def main() -> int:
         return emit_error(f"Failed to load pipeline: {exc}", 42)
 
     device_used = move_pipeline_to_device(pipeline, torch, args.device)
+    if os.environ.get("SUBTITLE_MODEL_METRICS") == "1":
+        report_progress({"event": "model-device", "device": device_used, "fallback": device_used != args.device})
 
     # Load the waveform in memory instead of letting pyannote decode the file:
     # torchcodec (its default decoder) needs system FFmpeg shared libs, which
@@ -252,6 +254,8 @@ def main() -> int:
                 pass
         pipeline.to(torch.device("cpu"))
         device_used = "cpu"
+        if os.environ.get("SUBTITLE_MODEL_METRICS") == "1":
+            report_progress({"event": "model-device", "device": device_used, "fallback": True})
         try:
             diarization = pipeline({"waveform": waveform, "sample_rate": sample_rate}, hook=make_progress_hook(), **kwargs)
         except Exception as cpu_exc:

@@ -333,7 +333,7 @@
                 <span id="footerRuntimeSummary">正在检测本地服务</span>
               </span>
               <span class="footer-sep" aria-hidden="true">·</span>
-              <span class="footer-status-item" id="footerGpuSummary">硬件加速检测中</span>
+              <button type="button" class="footer-status-item" id="footerGpuSummary" title="查看模型资源">模型资源</button>
               <span class="footer-sep" aria-hidden="true">·</span>
               <span class="footer-status-item mono" id="footerEngineSummary">准备就绪</span>
             </div>
@@ -403,7 +403,7 @@
             </div>
           </section>
 
-          <!-- Settings Slide-over Drawer (All 4 Tabs Accessible Anytime) -->
+          <!-- Settings Slide-over Drawer -->
           <div class="settings-backdrop hidden" id="settingsBackdrop"></div>
           <section class="settings-panel hidden" id="settingsPanel" aria-label="settings drawer">
             <div class="panel-header">
@@ -418,6 +418,7 @@
               <button class="settings-tab active" type="button" data-settings-tab="asr">语音识别</button>
               <button class="settings-tab" type="button" data-settings-tab="llm">大模型翻译</button>
               <button class="settings-tab" type="button" data-settings-tab="style">字幕样式</button>
+              <button class="settings-tab" type="button" data-settings-tab="resources">模型资源</button>
               <button class="settings-tab" type="button" data-settings-tab="runtime">运行环境</button>
             </div>
 
@@ -804,6 +805,38 @@
                     </label>
                   </div>
                 </div>
+              </div>
+
+              <div class="settings-page hidden" data-settings-page="resources">
+                <section class="resource-card">
+                  <div class="resource-row">
+                    <h3>系统内存</h3>
+                    <span id="resourceUpdate">正在读取…</span>
+                  </div>
+                  <strong id="resourceMemory">—</strong>
+                  <progress id="resourceMemoryBar" aria-label="系统可用内存占比" max="100" value="0"></progress>
+                  <p>本地翻译根据可用内存和模型大小分配 1、2 或 4 路并发。内存紧张时减少新请求，正在生成的内容不受影响。</p>
+                </section>
+                <section class="resource-card">
+                  <div class="resource-row">
+                    <h3>本地翻译</h3>
+                    <span class="resource-state" id="translationState">—</span>
+                  </div>
+                  <div id="translationResources"></div>
+                  <div class="resource-row">
+                    <p>空闲约 10 分钟后自动卸载。卸载会保留模型文件，下次使用时自动加载。</p>
+                    <button type="button" class="secondary-button" id="unloadLocalModelButton" disabled>卸载模型</button>
+                  </div>
+                  <div id="resourceMessage" role="status"></div>
+                </section>
+                <section class="resource-card">
+                  <div class="resource-row">
+                    <h3>语音识别</h3>
+                    <span class="resource-state" id="recognitionState">—</span>
+                  </div>
+                  <div id="recognitionResources"></div>
+                  <p>识别模型随任务启动，进程结束后自动释放。速度表示每秒处理的音频时长。</p>
+                </section>
               </div>
 
               <div class="settings-page hidden" data-settings-page="runtime">

@@ -9,7 +9,7 @@
     "dev": "node server.js",
     "dev:asr": "node -e \"Object.assign(process.env, { ASR_ENGINE: 'faster-whisper', WHISPER_MODEL: 'tiny', ASR_DEVICE: 'cpu', ASR_COMPUTE_TYPE: 'int8', HF_HUB_DISABLE_SYMLINKS_WARNING: '1' }); require('./server.js')\"",
     "setup:asr": "uv venv && uv pip install -r requirements-asr.txt",
-    "check": "node --check server.js && node --check local-llm.js && node --check crisp-asr.js && node --check app.js && node --check electron/main.js && node --check electron/cuda-runtime.js && node --check electron/resumable-download.js && node --check electron/speaker-models.js && node --check electron/speaker-runtime.js && node --check electron/settings-store.js && node --check electron/privacy.js && node --check scripts/prepare-runtime.js && node --check tools/prepare-licenses.cjs && node --check tools/audit-bundle.cjs && node --check scripts/afterpack-icon.js",
+    "check": "node --check server.js && node --check local-llm.js && node --check crisp-asr.js && node --check app.js && node --check electron/main.js && node --check electron/model-resources.js && node --check electron/cuda-runtime.js && node --check electron/resumable-download.js && node --check electron/speaker-models.js && node --check electron/speaker-runtime.js && node --check electron/settings-store.js && node --check electron/privacy.js && node --check scripts/prepare-runtime.js && node --check tools/prepare-licenses.cjs && node --check tools/audit-bundle.cjs && node --check scripts/afterpack-icon.js",
     "test:unit": "node --test tests/*.test.js",
     "test:smoke": "node tests/smoke_word_split_repair.js && node tests/smoke_split_counterexamples.js",
     "prepare:runtime": "node scripts/prepare-runtime.js",

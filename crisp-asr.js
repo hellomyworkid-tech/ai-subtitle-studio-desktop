@@ -1539,7 +1539,7 @@ function writeFileAtomicLocal(filePath, content) {
 
 // ---- Subprocess execution --------------------------------------------------
 
-function spawnCrispAsr({ binary, args, onLog, trackProcess, isCancelled, spawn = childProcess.spawn, platform = process.platform }) {
+function spawnCrispAsr({ binary, args, onLog, trackProcess, isCancelled, gpuOnly = false, spawn = childProcess.spawn, platform = process.platform }) {
   return new Promise((resolve, reject) => {
     if (isCancelled && isCancelled()) {
       const err = new Error("Task cancelled.");
@@ -1558,6 +1558,30 @@ function spawnCrispAsr({ binary, args, onLog, trackProcess, isCancelled, spawn =
     let stdout = "";
     let stderr = "";
     let loggedMetalCompile = false;
+    // The pinned engine can exit successfully on CPU even with --gpu-backend.
+    // Keep the model's initialization verdict across chunks and log truncation.
+    // CPU_REPACK and cpu_blas also occur in GPU runs.
+    let cpuBackend = false;
+    const pending = { stdout: "", stderr: "" };
+    const readLines = (lines) => {
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (!cpuBackend && /^cohere(?:_v2)?:\s+(?:encoder\b.*?\b)?backend[:\s]+CPU\b/i.test(trimmed)) {
+          cpuBackend = true;
+          if (gpuOnly) child.kill?.("SIGTERM");
+        }
+        if (/pipeline cache created/i.test(trimmed)) {
+          if (!loggedMetalCompile) {
+            loggedMetalCompile = true;
+            onLog?.("Cohere CrispASR: 首次初始化 Apple Metal 加速着色器缓存（约需 20–30 秒，后续秒开）……");
+          }
+          continue;
+        }
+        if (/step-graph cache ACTIVE/i.test(trimmed)) continue;
+        if (/crispasr:|ggml_vulkan:|cohere|error|warn/i.test(trimmed)) onLog?.(trimmed);
+      }
+    };
     const handleChunk = (chunk, isErr) => {
       const text = chunk.toString("utf8");
       if (isErr) {
@@ -1571,25 +1595,10 @@ function spawnCrispAsr({ binary, args, onLog, trackProcess, isCancelled, spawn =
           stdout = stdout.slice(-16000);
         }
       }
-      for (const line of text.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) {
-          continue;
-        }
-        if (/pipeline cache created/i.test(trimmed)) {
-          if (!loggedMetalCompile) {
-            loggedMetalCompile = true;
-            onLog?.("Cohere CrispASR: 首次初始化 Apple Metal 加速着色器缓存（约需 20–30 秒，后续秒开）……");
-          }
-          continue;
-        }
-        if (/step-graph cache ACTIVE/i.test(trimmed)) {
-          continue;
-        }
-        if (/crispasr:|ggml_vulkan:|cohere|error|warn/i.test(trimmed)) {
-          onLog?.(trimmed);
-        }
-      }
+      const stream = isErr ? "stderr" : "stdout";
+      const lines = (pending[stream] + text).split(/[\r\n]/);
+      pending[stream] = lines.pop().slice(-16000);
+      readLines(lines);
     };
     child.stdout?.on("data", (chunk) => handleChunk(chunk, false));
     child.stderr?.on("data", (chunk) => handleChunk(chunk, true));
@@ -1599,10 +1608,15 @@ function spawnCrispAsr({ binary, args, onLog, trackProcess, isCancelled, spawn =
     });
     child.on("close", (code, signal) => {
       untrack?.();
+      readLines([pending.stdout, pending.stderr]);
       if (isCancelled && isCancelled()) {
         const err = new Error("Task cancelled.");
         err.cancelled = true;
         reject(err);
+        return;
+      }
+      if (gpuOnly && cpuBackend) {
+        reject(new Error("引擎实际使用了 CPU，已停止本次仅 GPU 识别。"));
         return;
       }
       if (code !== 0) {
@@ -1613,7 +1627,7 @@ function spawnCrispAsr({ binary, args, onLog, trackProcess, isCancelled, spawn =
         reject(err);
         return;
       }
-      resolve({ stdout, stderr });
+      resolve({ cpuBackend });
     });
   });
 }
@@ -1732,7 +1746,8 @@ async function retryCrispWindows(rows, vad, language, attempt, workDir, hooks) {
   const start = Date.now();
   hooks.onProgress?.(80, `ASR: 正在重试 ${selected.length} 个低输出或复读片段……`);
   fs.writeFileSync(vadPath, JSON.stringify({ crispasr_vad: { ...vad, slices, num_slices: slices.length } }));
-  await spawnCrispAsr({ ...hooks, binary: attempt.binary, args });
+  const { cpuBackend } = await spawnCrispAsr({ ...hooks, binary: attempt.binary, args });
+  if (cpuBackend && attempt.backend !== "cpu") hooks.onLog?.("Cohere 异常片段重试已回退到 CPU。");
   const retry = JSON.parse(fs.readFileSync(prefix + ".json", "utf8")).transcription;
   const aligned = alignCrispRetries(retry, slices);
   const effectiveLang = language || inferLanguageFromText(rows.map(row => row.text).join(" "));
@@ -1876,6 +1891,8 @@ async function runCrispAsrTranscribe({
     if (!attempts.length) {
       throw new Error("未检测到可用的 GPU，请刷新设备或改用自动、CPU。");
     }
+    // An explicit CPU selection is different from an automatic GPU fallback.
+    const trackAttempt = child => trackProcess?.(child, { allowCpuFallback: !gpuOnly && attempts[0].backend !== "cpu" });
     let usedAttempt = null;
     let lastError = null;
     let warning = "";
@@ -1886,16 +1903,25 @@ async function runCrispAsrTranscribe({
       onProgress?.(16, `ASR: Cohere Transcribe 2 识别中（${model.id} · ${attempt.label}）……`);
       onLog?.(`Cohere CrispASR: 启动 ${attempt.label}（model=${model.id}, lang=${normalizedLang || "auto"}）`);
       try {
-        await spawnCrispAsr({
+        const { cpuBackend } = await spawnCrispAsr({
           binary: attempt.binary,
           args: attempt.args,
+          gpuOnly,
           onLog,
-          trackProcess,
+          trackProcess: trackAttempt,
           isCancelled,
           spawn,
           platform
         });
-        usedAttempt = attempt;
+        if (cpuBackend && attempt.backend !== "cpu") {
+          // Reuse the completed transcription. Explicitly use CPU for any
+          // optional retry windows instead of repeating the failed GPU setup.
+          usedAttempt = attempts.find(item => item.backend === "cpu");
+          warning = "Cohere GPU 加速不可用，引擎已自动回退到 CPU 完成识别。";
+          onLog?.(warning);
+        } else {
+          usedAttempt = attempt;
+        }
         break;
       } catch (error) {
         if (error?.cancelled || (isCancelled && isCancelled())) {
@@ -1925,7 +1951,7 @@ async function runCrispAsrTranscribe({
     if (retryWindows === true && vad) {
       try {
         crispJson.transcription = await retryCrispWindows(crispJson.transcription, vad, normalizedLang, usedAttempt, workDir,
-          { onProgress, onLog, trackProcess, isCancelled, spawn, platform });
+          { onProgress, onLog, trackProcess: trackAttempt, isCancelled, gpuOnly, spawn, platform });
       } catch (error) {
         if (error?.cancelled || isCancelled?.()) throw error;
         onLog?.(`Cohere CrispASR: 异常片段重试失败，保留首次结果（${error.message}）。`);

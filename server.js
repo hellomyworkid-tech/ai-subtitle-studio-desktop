@@ -9,6 +9,7 @@ const speakerRuntime = require("./electron/speaker-runtime");
 const os = require("node:os");
 const path = require("node:path");
 const localLlm = require("./local-llm.js");
+const modelResources = require("./electron/model-resources");
 const review = require("./electron/translation-review.js");
 const crispAsr = require("./crisp-asr.js");
 const cudaRuntime = require("./electron/cuda-runtime");
@@ -250,6 +251,19 @@ async function handleRequest(req, res) {
 
     if (req.method === "POST" && req.url === "/api/xxl-engine/download") {
       return runDownloadTask(req, res, handleDownloadXxlEngine);
+    }
+
+    if (req.method === "GET" && req.url === "/api/model-resources") {
+      const [memory, translation, recognition] = await Promise.all([
+        modelResources.memory(), localLlm.modelStatus(), modelResources.recognitionStatus()
+      ]);
+      return sendJson(res, 200, { ok: true, memory, translation, recognition });
+    }
+
+    if (req.method === "POST" && req.url === "/api/local-llm/unload") {
+      const { modelId } = await readJsonBody(req);
+      const stopped = localLlm.unloadModel(modelId);
+      return sendJson(res, stopped ? 200 : 409, stopped ? { ok: true } : { error: "模型状态已变化，请刷新后再试。" });
     }
 
     if (req.method === "GET" && req.url === "/api/local-llm/status") {
@@ -1152,6 +1166,7 @@ async function handleTranscribeLocked(req, res, payload, job) {
         taskId: getTaskId(req),
         jobId: job.id,
         cudaRuntimeDir: device === "cuda" ? getCudaRuntimeDir() : "",
+        inference: { name: "Whisper " + path.basename(asrConfig.model) },
         resolveOnAsrCompleteFile: transcriptPath
       });
     };
@@ -2016,6 +2031,7 @@ async function prepareLocalLlmConfig(llmConfig, taskId = "") {
   llmConfig.baseUrl = info.baseUrl;
   llmConfig.apiKey = info.apiKey;
   llmConfig.localParallel = info.parallel;
+  llmConfig.localCpuFallback = info.cpuFallback;
   return llmConfig;
 }
 
@@ -2185,13 +2201,12 @@ function resolveCrispAsrOverlapDevice(asrConfig = {}) {
 }
 
 async function runCrispAsrAsr({ job, asrConfig, transcriptPath, transcriptJsonPath, taskId }) {
-  try {
-    fs.unlinkSync(transcriptPath);
-  } catch {}
-  try {
-    fs.unlinkSync(transcriptJsonPath);
-  } catch {}
+  // CrispASR decodes in a private work directory and replaces outputs on
+  // success. A rejected GPU run must leave the previous transcript intact.
   const trackKeys = { taskId, jobId: job.id };
+  const model = crispAsr.getCrispAsrModel(asrConfig.cohereModel);
+  let inference;
+  let allowCpuFallback = false;
   return crispAsr.runCrispAsrTranscribe({
     dataDir,
     audioPath: job.audioPath,
@@ -2202,8 +2217,13 @@ async function runCrispAsrAsr({ job, asrConfig, transcriptPath, transcriptJsonPa
     transcriptPath,
     transcriptJsonPath,
     onProgress: (percent, detail) => setTaskProgress(taskId, percent, detail),
-    onLog: (line) => appendTaskLog(taskId, line),
-    trackProcess: (child) => {
+    onLog: (line) => {
+      modelResources.readCohere(inference, line, allowCpuFallback);
+      appendTaskLog(taskId, line);
+    },
+    trackProcess: (child, attempt) => {
+      allowCpuFallback = Boolean(attempt?.allowCpuFallback);
+      inference = modelResources.monitor(child, { name: model?.label.split("（")[0] || "Cohere", weights: model?.bytes });
       trackTaskProcess(trackKeys, child);
       return () => untrackTaskProcess(trackKeys, child);
     },
@@ -2364,6 +2384,15 @@ async function handleTranslateLocked(req, res, payload) {
     return sendJson(res, 400, { error: "Invalid targetLanguage." });
   }
   const llmConfig = await resolveTaskLlmConfig(payload.llmConfig, targetLanguage);
+  const release = isLocalLlmProvider(llmConfig.provider) && localLlm.holdModel(llmConfig.model);
+  try {
+    return await translateJob(req, res, payload, targetLanguage, llmConfig);
+  } finally {
+    if (release) release();
+  }
+}
+
+async function translateJob(req, res, payload, targetLanguage, llmConfig) {
   const subtitleStyle = normalizeSubtitleStyle(payload.subtitleStyle);
   let transcriptPath = null;
   let job = null;
@@ -2516,6 +2545,7 @@ async function handleTranslateLocked(req, res, payload) {
   sendJson(res, 200, {
     ok: true,
     engine: llmConfig.provider,
+    ...(llmConfig.localCpuFallback ? { warning: "Metal 初始化失败，本地翻译已使用 CPU 完成。" } : {}),
     targetLanguage,
     count: translatedSegments.length,
     translatedFile: toClientPath(translatedSrtPath),
@@ -3101,6 +3131,7 @@ async function handleTestLlm(req, res) {
   }
 
   let sample;
+  const release = isLocalLlmProvider(config.provider) && localLlm.holdModel(config.model);
   try {
     await prepareLocalLlmConfig(config, getTaskId(req));
     [sample] = await translateSegments(
@@ -3122,6 +3153,8 @@ async function handleTestLlm(req, res) {
       provider: config.provider,
       model: config.model
     });
+  } finally {
+    if (release) release();
   }
 
   sendJson(res, 200, {
@@ -4804,6 +4837,8 @@ async function runFasterWhisperXxlAsr({ job, asrConfig, xxl, transcriptPath, tra
     let timer = null;
     const trackKeys = { taskId, jobId: job.id };
     const child = childProcess.spawn(xxl.exePath, args, { windowsHide: true, env: childEnvironment() });
+    modelResources.monitor(child, { name: "Whisper XXL " + xxl.modelId, seconds: audioDurationSeconds,
+      device: asrConfig.device.toUpperCase() + "（启动参数）" });
     trackTaskProcess(trackKeys, child);
     const settle = (fn, arg) => {
       if (settled) {
@@ -5324,6 +5359,7 @@ async function runFunAsrZhAsr({ job, asrConfig, transcriptPath, transcriptJsonPa
   const result = await runPython(pythonPath, args, {
     taskId,
     jobId: job.id,
+    inference: { name: "FunASR · Paraformer" },
     cudaRuntimeDir: device === "cuda" ? getCudaRuntimeDir() : ""
   });
   if (result && result.ok === false) {
@@ -5490,7 +5526,10 @@ async function runFunAsrSpeakerDiarization(job, asrConfig, taskId) {
       "--out", outPath,
       "--device", getFunAsrDevice(),
       "--max-speakers", String(Number.isInteger(asrConfig.maxSpeakers) ? asrConfig.maxSpeakers : 6)
-    ], { taskId, jobId: job.id, timeoutMs: getDiarizationTimeoutMs(job.audioPath), diarizationProgress: true });
+    ], {
+      taskId, jobId: job.id, timeoutMs: getDiarizationTimeoutMs(job.audioPath), diarizationProgress: true,
+      inference: { name: "说话人分离 · CAM++", speaker: true }
+    });
     const turns = readDiarizationTurnsFile(outPath) || (result && Array.isArray(result.turns) ? result.turns : null);
     if (!turns || turns.length === 0) {
       appendTaskLog(taskId, `Speaker diarization unavailable: ${result?.error || "no speaker turns returned"}. Continuing without speakers.`);
@@ -5951,6 +5990,7 @@ async function runPyannoteSpeakerDiarization(job, asrConfig, taskId) {
       jobId: job.id,
       timeoutMs: getDiarizationTimeoutMs(job.audioPath),
       diarizationProgress: true,
+      inference: { name: "说话人分离 · pyannote", speaker: true },
       env: {
         PYANNOTE_CACHE: cacheDir,
         HF_HUB_CACHE: cacheDir,
@@ -8422,6 +8462,7 @@ function extractNvidiaGpuFromWmic(output) {
 function makeChildEnv(options = {}) {
   const env = childEnvironment();
   Object.assign(env, options.env || {});
+  if (options.inference) env.SUBTITLE_MODEL_METRICS = "1";
   const extraPath = [];
   if (options.cudaRuntimeDir) {
     extraPath.push(options.cudaRuntimeDir);
@@ -8509,6 +8550,7 @@ function runPython(pythonPath, args, options = {}) {
         env: makeChildEnv(options)
       });
       trackTaskProcess(options, child);
+      if (options.inference) modelResources.monitorPython(child, options.inference);
       setProcessPriorityBelowNormal(child.pid);
     } catch (error) {
       reject(error);
@@ -12669,10 +12711,13 @@ function buildOpenAiCompatibleHeaders(config = {}) {
 }
 
 async function requestOpenAiCompatibleChat(url, body, timeoutMs, timeoutMessage, config = {}, taskId = "") {
-  if (config.provider === "local") {
-    // Keeps the idle timer from stopping llama-server mid-task.
-    localLlm.touchLocalLlmServer();
-  }
+  const request = () => sendOpenAiCompatibleChat(url, body, timeoutMs, timeoutMessage, config, taskId);
+  return config.provider === "local"
+    ? localLlm.runRequest(config, request, () => isTaskCancelled(taskId))
+    : request();
+}
+
+async function sendOpenAiCompatibleChat(url, body, timeoutMs, timeoutMessage, config, taskId) {
   const headers = buildOpenAiCompatibleHeaders(config);
   const effortKey = `${config.provider || "openai"}/${body.model || ""}`;
   const effort = openAiReasoningEffortUnsupported.has(effortKey) ? "" : getOpenAiReasoningEffort(config);
@@ -18892,7 +18937,8 @@ async function translateWithProvider(segments, targetLanguage, config, taskId = 
 function getTranslationConcurrency(config = {}) {
   const configured = Number(config.translationConcurrency || process.env.TRANSLATION_CONCURRENCY || 0);
   if (Number.isFinite(configured) && configured > 0) {
-    return clampNumber(configured, 1, 10, 6);
+    const max = config.provider === "local" ? config.localParallel || 1 : 10;
+    return Math.min(max, clampNumber(configured, 1, 10, 6));
   }
   const provider = String(config.provider || "").toLowerCase();
   if (provider === "local") {

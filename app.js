@@ -970,6 +970,144 @@ stepExtract.addEventListener("click", () => setWorkflowView("extract"));
 stepTranscribe.addEventListener("click", () => setWorkflowView("translate"));
 stepExport.addEventListener("click", () => setWorkflowView("export"));
 
+const resourceUpdate = document.querySelector("#resourceUpdate");
+const resourceMessage = document.querySelector("#resourceMessage");
+const unloadLocalModelButton = document.querySelector("#unloadLocalModelButton");
+let resourceTimer;
+let resourcePageOpen = false;
+let resourcePending = false;
+let resourceReload = false;
+let resourceUnloading = false;
+let resourceModelId = "";
+let resourceTesting = 0;
+let resourceVersion = 0;
+
+function resourceSize(bytes) {
+  return bytes >= 1024 ** 3 ? (bytes / 1024 ** 3).toFixed(1) + " GiB" : Math.round(bytes / 1024 ** 2) + " MiB";
+}
+
+function resourceDetails(model, translation, recent = false) {
+  if (!model) return "<p>本次启动后暂无运行记录</p>";
+  const speed = model.speed > 0 ? model.speed.toFixed(1) + (translation ? " token/s" : " 倍实时") : "未报告";
+  const device = model.device || (recent || model.slots ? "未报告" : "等待引擎报告");
+  const rows = [["推理设备", device + (model.cpuFallback ? "（GPU 不可用，已回退）" : "")]];
+  if (!model.speaker) rows.push([translation ? "最近生成速度" : "识别速度", speed]);
+  if (!recent) {
+    if (model.rss) rows.push(["进程常驻内存", resourceSize(model.rss)]);
+    else if (model.bufferBytes) rows.push(["引擎缓冲区合计", resourceSize(model.bufferBytes)]);
+    else if (model.weights) rows.push(["模型文件大小", resourceSize(model.weights)]);
+    else rows.push(["进程常驻内存", "暂不可用"]);
+    if (model.limit) rows.push(["运行中 / 并发限制", model.activeRequests + " / " + model.limit + " 路（启动上限 " + model.slots + "）"]);
+    if (model.layers?.total) rows.push(["GPU 加载层数", model.layers.gpu + " / " + model.layers.total]);
+  }
+  const previous = model.success === false ? "上次未完成" : "上次运行";
+  const label = recent ? previous + " · " + new Date(model.finishedAt).toLocaleTimeString() + " · " : "";
+  const hint = !recent && !model.rss && (model.weights || model.bufferBytes)
+    ? "<p>暂时无法读取进程内存，以上大小仅供参考。</p>" : "";
+  return "<strong>" + escapeHtml(label + model.name) + "</strong><dl>" + rows.map(([title, value]) =>
+    "<div><dt>" + title + "</dt><dd>" + escapeHtml(value) + "</dd></div>").join("") + "</dl>" + hint;
+}
+
+function renderResourceStatus({ memory, translation, recognition }) {
+  const active = recognition.active;
+  const state = translation.state;
+  const labels = { idle: "未加载", loading: "加载中", busy: "使用中", ready: "已加载 · 空闲" };
+  const summary = [];
+  for (const item of active) {
+    const prefix = item.speaker ? "说话人分离" : "识别";
+    const device = item.cpuFallback ? "CPU 回退" : item.device || "等待设备";
+    summary.push(prefix + " · " + device);
+  }
+  if (state !== "idle") {
+    const device = translation.cpuFallback ? "CPU 回退" : translation.device || (state === "loading" ? labels[state] : "设备未报告");
+    summary.push([translation.name || "翻译", device, translation.limit && translation.limit + " 路"].filter(Boolean).join(" · "));
+  }
+  footerGpuSummary.textContent = summary.join("  /  ") || "模型资源 · 空闲";
+  footerGpuSummary.title = footerGpuSummary.textContent + " · 点击查看模型资源";
+  if (!resourcePageOpen) return;
+  if (state !== "idle" && resourceMessage.dataset.unloaded === "true") resourceMessage.textContent = "";
+  resourceUpdate.textContent = "自动更新 · " + new Date().toLocaleTimeString();
+  document.querySelector("#resourceMemory").textContent = (memory.estimated ? "估计可用 " : "可用 ") +
+    resourceSize(memory.available) + " / 共 " + resourceSize(memory.total);
+  document.querySelector("#resourceMemoryBar").value = memory.total ? memory.available / memory.total * 100 : 0;
+  const status = (selector, text, running) => {
+    const tag = document.querySelector(selector);
+    tag.textContent = text;
+    tag.classList.toggle("running", running);
+  };
+  status("#translationState", labels[state], state !== "idle");
+  status("#recognitionState", active.length ? "识别中" : recognition.recent ? "已释放" : "空闲", active.length > 0);
+  document.querySelector("#translationResources").innerHTML = state === "idle"
+    ? resourceDetails(translation.recent, true, true) : resourceDetails(translation, true);
+  document.querySelector("#recognitionResources").innerHTML = active.length
+    ? active.map(item => resourceDetails(item, false)).join("")
+    : resourceDetails(recognition.recent, false, true);
+  resourceModelId = state === "ready" ? translation.id : "";
+  unloadLocalModelButton.disabled = !resourceModelId || resourceUnloading;
+}
+
+function scheduleResourceRefresh(delay = 0) {
+  window.clearTimeout(resourceTimer);
+  resourceTimer = window.setTimeout(refreshModelResources, delay);
+}
+
+async function refreshModelResources() {
+  if (resourcePending || resourceUnloading) {
+    resourceReload = true;
+    return;
+  }
+  const version = resourceVersion;
+  resourcePending = true;
+  let next = 0;
+  try {
+    const response = await fetch("/api/model-resources", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (resourceUnloading || version !== resourceVersion) return;
+    renderResourceStatus(data);
+    if (data.recognition.active.length || ["busy", "loading"].includes(data.translation.state)) next = 1200;
+    else if (data.translation.state === "ready") next = 12000;
+  } catch {
+    resourceUpdate.textContent = "暂时无法获取状态";
+    footerGpuSummary.textContent = "模型资源 · 状态未知";
+    footerGpuSummary.title = "点击查看模型资源";
+    unloadLocalModelButton.disabled = true;
+    resourceModelId = "";
+  } finally {
+    resourcePending = false;
+    if (activeTaskController || batchActive || resourceTesting || resourcePageOpen) next = 1500;
+    if (resourceReload || next) scheduleResourceRefresh(resourceReload ? 0 : next);
+    resourceReload = false;
+  }
+}
+
+footerGpuSummary.addEventListener("click", () => openModelSettings("resources"));
+unloadLocalModelButton.addEventListener("click", async () => {
+  if (resourceUnloading || !resourceModelId) return;
+  resourceVersion++;
+  resourceUnloading = true;
+  unloadLocalModelButton.disabled = true;
+  resourceMessage.dataset.unloaded = "false";
+  resourceMessage.textContent = "正在卸载…";
+  try {
+    const response = await fetch("/api/local-llm/unload", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ modelId: resourceModelId }), signal: AbortSignal.timeout(10000)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "卸载失败");
+    resourceMessage.dataset.unloaded = "true";
+    resourceMessage.textContent = "已卸载，模型文件已保留。";
+  } catch (error) {
+    resourceMessage.textContent = formatFetchError(error);
+  } finally {
+    resourceModelId = "";
+    resourceUnloading = false;
+    refreshModelResources();
+  }
+});
+scheduleResourceRefresh();
+
 function openModelSettings(tab = "llm") {
   settingsDrawerOpen = true;
   mountSettingsBlocksInDrawer();
@@ -980,6 +1118,7 @@ function openModelSettings(tab = "llm") {
 }
 
 function closeModelSettings() {
+  resourcePageOpen = false;
   settingsDrawerOpen = false;
   settingsPanel.classList.add("hidden");
   settingsBackdrop.classList.add("hidden");
@@ -990,6 +1129,14 @@ function closeModelSettings() {
 }
 
 function setSettingsTab(tab) {
+  resourcePageOpen = tab === "resources";
+  if (resourcePageOpen) {
+    settingsPanel.querySelector(".settings-body").scrollTop = 0;
+    resourceMessage.textContent = "";
+    resourceModelId = "";
+    unloadLocalModelButton.disabled = true;
+    refreshModelResources();
+  }
   if (tab === "asr") refreshSpeakerModels();
   for (const button of settingsTabs) {
     button.classList.toggle("active", button.dataset.settingsTab === tab);
@@ -1451,6 +1598,7 @@ function updateAudioStage() {
 function beginTask(jobId = currentJobId, { continueLog = false, onProgress } = {}) {
   taskDetail.title = "";
   activeTaskController = new AbortController();
+  scheduleResourceRefresh();
   activeTaskId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   activeTaskJobId = jobId || "";
   // Default: this task is not resumable. Resumable steps (recognize/translate)
@@ -1689,6 +1837,7 @@ function endTask(controller = activeTaskController, { stopped = false } = {}) {
   }
   const endedTaskId = activeTaskId;
   activeTaskController = null;
+  scheduleResourceRefresh();
   activeTaskId = "";
   activeTaskJobId = "";
   // After an explicit stop of a resumable step, offer 继续 / 重新开始 in the
@@ -2157,6 +2306,7 @@ async function runBatchLoop({ stepName, isItemDone, processItem, restart = false
   batchStopRequested = false;
   batchController = new AbortController();
   activeTaskController = batchController;
+  scheduleResourceRefresh();
   activeTaskId = "";
   showTaskWarning("");
   resetTaskLog();
@@ -2220,6 +2370,7 @@ async function runBatchLoop({ stepName, isItemDone, processItem, restart = false
   } finally {
     batchActive = false;
     activeTaskController = null;
+    scheduleResourceRefresh();
     activeTaskId = "";
     stopTaskLogPolling();
     stoppingTask = false;
@@ -2884,6 +3035,8 @@ saveSettingsButton.addEventListener("click", async () => {
 
 testModelButton.addEventListener("click", async () => {
   saveModelSettings();
+  resourceTesting++;
+  scheduleResourceRefresh();
   const revision = modelSettingsRevision;
   settingsStatus.textContent = "\u6b63\u5728\u6d4b\u8bd5\u914d\u7f6e";
   try {
@@ -2905,6 +3058,9 @@ testModelButton.addEventListener("click", async () => {
     lastLlmConfigError = formatFetchError(error);
     settingsStatus.textContent = lastLlmConfigError;
     updateLlmConfigAlert();
+  } finally {
+    resourceTesting--;
+    scheduleResourceRefresh();
   }
 });
 
@@ -3836,6 +3992,7 @@ async function translateSubtitles(options = {}) {
     currentBilingualVttFile = result.bilingualVttFile;
     currentStyledSubtitleFile = getSelectedSubtitleFile();
     taskStatus.textContent = text.translateDone;
+    showTaskWarning(result.warning || "");
     taskDetail.textContent = `ASS: ${currentStyledSubtitleFile}`;
     nextButton.textContent = "\u8fdb\u5165\u538b\u5236\u5bfc\u51fa";
     nextButton.disabled = false;
@@ -5988,7 +6145,7 @@ function renderEnvironment() {
     stepEnvironmentMessage.textContent = message;
     stepEnvironmentAction.textContent = issue?.target ? "去设置" : "查看环境";
   }
-  syncStudioRuntimeFooter(latestCudaStatus);
+  syncStudioRuntimeFooter();
 }
 
 async function loadRecentJobs() {
@@ -7501,6 +7658,11 @@ function renderCohereDevice() {
     const label = name ? backend + " · " + name : backend;
     option.textContent = "GPU（" + label + "）";
     if (cohereDevice.value !== "cpu") {
+      if (gpu.backend === "metal") {
+        return setState(cohereDeviceStatus, cohereDevice.value === "gpu"
+          ? "识别时检查 Metal，仅使用 GPU，无法加速时停止。"
+          : "识别时优先尝试 Metal，无法加速时自动切换到 CPU。");
+      }
       const detail = cohereDevice.value === "gpu" ? "仅使用 GPU，失败时停止" : label + "，失败时自动切换到 CPU";
       return setState(cohereDeviceStatus, "GPU 加速已就绪 · " + detail, "ok");
     }
@@ -8751,20 +8913,7 @@ function updateStudioChromeSummaries() {
   }
 }
 
-function syncStudioRuntimeFooter(cudaResult) {
+function syncStudioRuntimeFooter() {
   footerRuntimeSummary.textContent = runtimeStatus.textContent;
-  if (footerGpuSummary) {
-    if (checkingCuda) {
-      footerGpuSummary.textContent = "硬件加速检测中";
-    } else if (cudaResult?.supported === false) {
-      footerGpuSummary.textContent = isMacClient ? "Apple Silicon Metal / MPS" : "CPU \u6a21\u5f0f";
-    } else if (cudaResult?.hasNvidiaGpu) {
-      footerGpuSummary.textContent = cudaResult.cudaRuntimeReady
-        ? `${cudaResult.gpuName || "NVIDIA GPU"} · CUDA`
-        : `${cudaResult.gpuName || "NVIDIA GPU"} · CUDA 未就绪`;
-    } else {
-      footerGpuSummary.textContent = cudaResult ? "CPU 模式" : "显卡检测失败";
-    }
-  }
 }
 
