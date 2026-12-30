@@ -62,6 +62,7 @@ function loadTaskLog() {
     ${timeoutConstant[0]}
     const text = { translating: "translating", transcribing: "transcribing" };
     const isTaskLogPinnedToBottom = () => true;
+    const scheduleResourceRefresh = () => {};
     const clearUtilityProgress = () => {};
     const finishUtilityProgress = () => {};
     const setTaskControl = () => {};

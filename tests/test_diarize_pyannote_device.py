@@ -231,6 +231,15 @@ class MainDeviceFallbackTests(unittest.TestCase):
         self.assertEqual(warning["event"], "asr-warning")
         self.assertEqual(warning["code"], "pyannote-cuda-fallback-cpu")
 
+    def test_app_metrics_report_mps_and_cpu_fallback(self):
+        with mock.patch.dict(os.environ, {"SUBTITLE_MODEL_METRICS": "1"}):
+            code, _, stderr, _ = run_main_with_fakes(fail_on=None, device="mps", fail_run_on="mps")
+        self.assertEqual(code, 0)
+        events = [json.loads(line) for line in stderr.splitlines()]
+        devices = [e for e in events if e["event"] == "model-device"]
+        self.assertEqual([e["device"] for e in devices], ["mps", "cpu"])
+        self.assertTrue(devices[-1]["fallback"])
+
     def test_cuda_success_reports_device_used_cuda(self):
         code, stdout, stderr, pipeline = run_main_with_fakes(fail_on=None)
         self.assertEqual(code, 0)

@@ -3197,3 +3197,93 @@ a.result-item:hover {
     grid-template-columns: 1fr;
   }
 }
+
+.settings-tabs { overflow-x: auto; }
+.settings-tab { flex-shrink: 0; }
+
+#footerGpuSummary {
+  border: 0;
+  padding: 3px 5px;
+  border-radius: 4px;
+  color: var(--st-ink-sub);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  max-width: 60%;
+  display: block;
+}
+
+#footerGpuSummary:hover,
+#footerGpuSummary:focus-visible {
+  background: var(--st-accent-soft);
+  color: var(--st-accent);
+}
+
+.resource-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid var(--st-border);
+  background: var(--st-surface);
+  color: var(--st-ink);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.resource-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.resource-card h3 { margin: 0; font-size: 14px; }
+.resource-card strong { font-weight: 600; }
+.resource-card p,
+.resource-card dt,
+.resource-row span {
+  margin: 0;
+  color: var(--st-ink-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.resource-state {
+  padding: 2px 8px;
+  background: var(--st-canvas);
+  border-radius: 8px;
+}
+
+.resource-state.running {
+  color: var(--st-accent);
+  background: var(--st-accent-soft);
+}
+
+.resource-card progress {
+  width: 100%;
+  height: 6px;
+  appearance: none;
+  border: 0;
+  overflow: hidden;
+  border-radius: 6px;
+}
+
+.resource-card progress::-webkit-progress-bar { background: var(--st-border); }
+.resource-card progress::-webkit-progress-value { background: var(--st-accent); }
+.resource-card dl {
+  margin: 10px 0 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(178px, 1fr));
+  gap: 10px;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--st-canvas);
+}
+
+.resource-card dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.resource-card dl + strong { display: block; margin-top: 16px; }
+.resource-card dl + p { margin-top: 6px; }
+#resourceMessage:empty { display: none; }
+#resourceMessage { color: var(--st-ink-sub); font-size: 12px; }
