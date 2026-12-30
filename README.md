@@ -44,6 +44,8 @@ AI 字幕工坊把听写、校对、翻译和导出放在同一处。制作双�
 | [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | 中、英、日、韩等语言的长访谈、课程 | 转写速度快，核显和纯 CPU 也有合适的型号 | 支持 14 种语言，Nano 版准确率略低 |
 | [FunASR Paraformer-zh](https://huggingface.co/funasr/paraformer-zh) | 普通话讲座、播客 | 针对普通话优化，CPU 上也能较快识别 | 中英频繁切换时，英文词容易识别错 |
 
+- **Paraformer** 可直接在识别设置中安装或更新至 FunASR 1.5.0。开启说话人分离后，按 350 毫秒的停顿检测短句，减少访谈中简短回答与前一句合并的情况。
+
 - **Whisper** 可先试 `small`。快速预览选 `tiny` 或 `base`，更看重准确率可试 `medium`、`large-v2` 或 `large-v3`。
 - 使用 **Cohere** 时，注重准确率可选 `Q5_K`，使用核显或显存有限可选 `Q4_K`，仅用 CPU 可选 `Nano Q8_0`。
 

@@ -264,8 +264,14 @@ async function handleRequest(req, res) {
       return handleDeleteLocalLlm(req, res);
     }
 
+    if (req.method === "GET" && req.url === "/api/funasr/status") {
+      res.setHeader("Cache-Control", "no-store");
+      return sendJson(res, 200, { ok: true, ...funAsrRuntimeStatus() });
+    }
+
     if (req.method === "GET" && req.url === "/api/crisp-asr/status") {
-      return sendJson(res, 200, { ok: true, ...getCrispAsrStatus() });
+      res.setHeader("Cache-Control", "no-store");
+      return sendJson(res, 200, { ok: true, ...await getCrispAsrStatus() });
     }
 
     if (req.method === "POST" && req.url === "/api/crisp-asr/download") {
@@ -300,6 +306,7 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === "GET" && req.url === "/api/asr-models") {
+      res.setHeader("Cache-Control", "no-store");
       return sendJson(res, 200, {
         ok: true,
         models: listAsrModels()
@@ -1279,14 +1286,14 @@ function speakerRuntimeStates(engine) {
   const pyannote = engine === "pyannote";
   const python = pyannote ? getPyannotePythonPath() : getFunAsrPythonPath();
   const marker = fs.existsSync(python) && readDepsSentinel(depsSentinelPathForPython(python));
+  const funReady = !pyannote && funAsrRuntimeStatus(python, marker).ready &&
+    marker?.["diarization-runtime"]?.hash === depsFingerprint(DIARIZATION_DEPENDENCY_PACKAGES);
   const states = {};
   for (const selected of ["auto", "cpu", "cuda"]) {
     let device = pyannote ? resolveDiarizationDevice({ diarizeDevice: selected }) : "cpu";
     const flavor = pyannote ? resolvePyannoteTorchFlavor(device) : "funasr";
     const cached = marker?.["pyannote-runtime"];
-    const ready = pyannote ? cached?.hash === pyannoteFingerprint(flavor, device) :
-      marker?.["funasr-runtime"]?.hash === depsFingerprint(FUNASR_DEPENDENCY_PACKAGES) &&
-      marker?.["diarization-runtime"]?.hash === depsFingerprint(DIARIZATION_DEPENDENCY_PACKAGES);
+    const ready = pyannote ? cached?.hash === pyannoteFingerprint(flavor, device) : funReady;
     if (ready && pyannote) device = pyannoteRunDevice(device, cached.device);
     const size = !ready && process.platform === "win32" && process.arch === "x64"
       ? speakerRuntime.wheelStatus(speakerRuntime.wheelPlan(flavor, torchWheelDir)) : {};
@@ -1306,10 +1313,17 @@ function speakerInstallProgress(taskId, detail) {
 async function handleInstallSpeakerRuntime(req, res) {
   const config = await readJsonBody(req);
   const engine = config?.engine;
-  if (!["funasr", "pyannote"].includes(engine)) return sendJson(res, 400, { error: "请选择分离引擎。" });
+  if (!["funasr", "pyannote", "paraformer"].includes(engine)) return sendJson(res, 400, { error: "请选择引擎。" });
   const taskId = getTaskId(req);
-  setTaskProgress(taskId, 0, "正在准备分离环境…");
+  const name = engine === "paraformer" ? "FunASR 环境" : "分离环境";
+  setTaskProgress(taskId, 0, "正在准备" + name + "…");
   try {
+    if (engine === "paraformer") {
+      await ensureFunAsrRuntime(taskId);
+      const state = funAsrRuntimeStatus();
+      if (!state.ready) throw new Error("FunASR 版本或依赖未通过检查。");
+      return sendJson(res, 200, { ok: true, state });
+    }
     if (engine === "pyannote") {
       const python = await ensurePyannotePython(taskId);
       await ensurePyannoteDependencies(python, taskId, { device: resolveDiarizationDevice(config) });
@@ -1324,7 +1338,7 @@ async function handleInstallSpeakerRuntime(req, res) {
     if (activeDownloads.get(taskId)?.controller.signal.aborted) throw error;
     const detail = redactDiagnostic(error.message, [apiToken]).split("\n").at(-1).slice(0, 160);
     const message = error.code === "ENOSPC" ? "磁盘空间不足，请清理后重试。" :
-      "分离环境安装失败，请查看运行日志并重试。" + detail;
+      name + "安装失败，请查看运行日志并重试。" + detail;
     appendTaskLog(taskId, message);
     return sendJson(res, 400, { error: message });
   }
@@ -2086,10 +2100,11 @@ async function handleDeleteLocalLlm(req, res) {
   sendJson(res, 200, { ok: true, ...getLocalLlmStatus() });
 }
 
-function getCrispAsrStatus() {
-  // Refresh the diagnostic cache when the user checks device availability.
+async function getCrispAsrStatus() {
+  const { vulkan } = crispAsr.findCrispAsrBinaries(dataDir);
+  const devices = vulkan ? await crispAsr.refreshCrispAsrDevices(vulkan) : [];
   const runtime = crispAsr.runtimeStatus(dataDir, {
-    probeDevices: binary => crispAsr.probeCrispAsrDevices(binary, { refresh: true })
+    probeDevices: binary => binary === vulkan ? devices : []
   });
   return {
     runtime,
@@ -2146,11 +2161,11 @@ async function handleDownloadCrispAsr(req, res) {
       download: taskDownloader(taskId, model.label)
     });
     setTaskProgress(taskId, 100, `${model.label} 已就绪。`);
-    sendJson(res, 200, { ok: true, ...getCrispAsrStatus() });
+    sendJson(res, 200, { ok: true, ...await getCrispAsrStatus() });
   } catch (error) {
     if (isCancelled()) throw error;
     appendTaskLog(taskId, `Cohere 语音模型下载失败：${error.message}`);
-    sendJson(res, 500, { error: `Cohere 语音模型下载失败：${error.message}`, ...getCrispAsrStatus() });
+    sendJson(res, 500, { error: `Cohere 语音模型下载失败：${error.message}`, ...await getCrispAsrStatus() });
   } finally {
     modelDownloadsInFlight.delete(downloadKey);
   }
@@ -2166,7 +2181,7 @@ async function handleDeleteCrispAsr(req, res) {
     return sendJson(res, 409, { error: `${model.label} 正在下载，请先停止。` });
   }
   crispAsr.deleteCrispAsrModel({ dataDir, modelId: model.id });
-  sendJson(res, 200, { ok: true, ...getCrispAsrStatus() });
+  sendJson(res, 200, { ok: true, ...await getCrispAsrStatus() });
 }
 
 function resolveCrispAsrOverlapDevice(asrConfig = {}) {
@@ -3257,6 +3272,11 @@ function sanitizeModelSettings(settings = {}) {
 
 function sanitizeAppSettings(settings = {}) {
   const asr = settings.asr || {};
+  // A retired engine may be saved by a previous build. Prefer a ready local
+  // Cohere installation, otherwise use the ordinary Whisper default.
+  const retired = ["sensevoice", "funasr-nano"].includes(asr.chineseEngine);
+  const localCohere = retired && crispAsr.runtimeStatus(dataDir, { probe: false }).installed
+    && crispAsr.listCrispAsrModels(dataDir).some(model => model.downloaded);
   const subtitleStyle = settings.subtitleStyle || {};
   const exportSettings = settings.export || {};
   return {
@@ -3272,9 +3292,9 @@ function sanitizeAppSettings(settings = {}) {
       vadSilenceMs: [500, 700, 1000, 1500].includes(Number(asr.vadSilenceMs)) ? Number(asr.vadSilenceMs) : 500,
       wordTimestamps: asr.wordTimestamps === "off" ? "off" : "on",
       denoiseMode: asr.denoiseMode === "mdx-net" ? "mdx-net" : "off",
-      diarize: normalizeBoolean(asr.diarize, true),
+      diarize: normalizeBoolean(retired ? asr.standardDiarize ?? asr.diarize : asr.diarize, true),
       maxSpeakers: normalizeMaxSpeakers(asr.maxSpeakers),
-      chineseEngine: ["funasr", "cohere"].includes(asr.chineseEngine) ? asr.chineseEngine : "whisper",
+      chineseEngine: localCohere ? "cohere" : normalizeChineseEngine(asr.chineseEngine || "whisper"),
       cohereModel: normalizeCohereModel(asr.cohereModel),
       cohereDevice: ["auto", "gpu", "cpu"].includes(asr.cohereDevice)
         ? asr.cohereDevice : asr.cohereDevice == null && asr.device === "cpu" ? "cpu" : "auto",
@@ -5170,7 +5190,9 @@ function clearDepsSentinel(sentinelPath, key) {
 
 // Packages covered by the FunASR runtime sentinel (import probes + the
 // aliyun-python-sdk-core pip source-build workaround).
-const FUNASR_DEPENDENCY_PACKAGES = ["torch", "torchaudio", "funasr", "modelscope", "aliyun-python-sdk-core"];
+const FUNASR_VERSION = "1.5.0";
+const FUNASR_PACKAGE = "funasr==" + FUNASR_VERSION;
+const FUNASR_DEPENDENCY_PACKAGES = ["torch", "torchaudio", FUNASR_PACKAGE, "modelscope", "aliyun-python-sdk-core"];
 // torch/torchaudio must be a MATCHED pair: unpinned resolution was seen in the
 // field pairing torch 2.13.0+cpu with torchaudio 2.11.0+cpu, which breaks
 // `import funasr` (torchaudio refuses the mismatched torch). 2.8.0 is the
@@ -5179,33 +5201,64 @@ const FUNASR_TORCH_PACKAGES = ["torch==2.8.0", "torchaudio==2.8.0"];
 // Every later install in the FunASR venv repeats the pins: a newer release of
 // some dependency may otherwise resolve a newer torch over them (seen with
 // pyannote.audio, see PYANNOTE_DEPENDENCY_PACKAGES).
-const FUNASR_RUNTIME_PACKAGES = ["funasr", "modelscope", ...FUNASR_TORCH_PACKAGES];
+const FUNASR_RUNTIME_PACKAGES = [FUNASR_PACKAGE, "modelscope", ...FUNASR_TORCH_PACKAGES];
+
+// Check installed metadata without importing PyTorch during UI refresh.
+function installedFunAsrVersion(python) {
+  const venv = venvDirFromPythonPath(python);
+  if (!venv || !fs.existsSync(python)) return "";
+  try {
+    const lib = path.join(venv, process.platform === "win32" ? "Lib" : "lib");
+    const dirs = process.platform === "win32" ? [lib] :
+      fs.readdirSync(lib).filter(n => /^python3\.\d+$/.test(n)).map(n => path.join(lib, n));
+    for (const dir of dirs) {
+      const site = path.join(dir, "site-packages");
+      const info = fs.readdirSync(site).find(n => /^funasr-[\d.]+[a-z0-9.+]*\.dist-info$/i.test(n));
+      if (info && fs.existsSync(path.join(site, "funasr", "__init__.py"))) {
+        return fs.readFileSync(path.join(site, info, "METADATA"), "utf8").match(/^Version: ([^\r\n]+)/m)?.[1].trim() || "";
+      }
+    }
+  } catch {}
+  return "";
+}
+
+function funAsrRuntimeStatus(python = getFunAsrPythonPath(), marker = readDepsSentinel(depsSentinelPathForPython(python))) {
+  const version = installedFunAsrVersion(python);
+  const ready = version === FUNASR_VERSION && (!depsSentinelPathForPython(python) ||
+    marker?.["funasr-runtime"]?.hash === depsFingerprint(FUNASR_DEPENDENCY_PACKAGES));
+  return { ready, version, target: FUNASR_VERSION, device: getFunAsrDevice() };
+}
 
 // On Windows, feeding uv the index directly can spend minutes resolving, then
 // restart a multi-GB download after a TLS error. Verify and resume the two
 // exact wheels first. uv/pip still resolve their small dependencies normally.
-async function ensureWindowsTorch(pythonPath, taskId, flavor, reinstall = false) {
-  const plan = speakerRuntime.wheelPlan(flavor, torchWheelDir);
+async function fetchRuntimeFiles(plan, taskId) {
   const transfer = activeDownloads.get(taskId);
   const signal = transfer?.controller.signal;
+  return speakerRuntime.fetchWheels(plan, async (file, offset, total) => {
+    const name = path.basename(file.destPath).split("-")[0];
+    const label = name === "torch" ? "PyTorch" : name === "torchaudio" ? "TorchAudio" : name;
+    appendTaskLog(taskId, label + " · " + formatBytes(file.bytes) + " · 支持断点续传");
+    const log = line => appendTaskLog(taskId, line);
+    if (transfer) return taskDownloader(taskId, label, offset, total)({ ...file, log });
+    let last = 0;
+    await downloadVerifiedFile({
+      ...file, log, isCancelled: () => isTaskCancelled(taskId),
+      onProgress(bytes) {
+        if (Date.now() - last < 10000) return;
+        last = Date.now();
+        log(label + " · " + formatBytes(offset + bytes) + " / " + formatBytes(total));
+      }
+    });
+  }, signal);
+}
+
+async function ensureWindowsTorch(pythonPath, taskId, flavor, reinstall = false) {
+  const plan = speakerRuntime.wheelPlan(flavor, torchWheelDir);
   const packages = flavor === "funasr" ? FUNASR_TORCH_PACKAGES : PYANNOTE_TORCH_PACKAGES[flavor];
   let localFiles = null;
   const install = async () => {
-    localFiles = await speakerRuntime.fetchWheels(plan, async (file, offset, total) => {
-      const label = file === plan[0] ? "PyTorch" : "TorchAudio";
-      appendTaskLog(taskId, label + " · " + formatBytes(file.bytes) + " · 支持断点续传");
-      const log = line => appendTaskLog(taskId, line);
-      if (transfer) return taskDownloader(taskId, label, offset, total)({ ...file, log });
-      let last = 0;
-      await downloadVerifiedFile({
-        ...file, log, isCancelled: () => isTaskCancelled(taskId),
-        onProgress(bytes) {
-          if (Date.now() - last < 10000) return;
-          last = Date.now();
-          log(label + " · " + formatBytes(offset + bytes) + " / " + formatBytes(total));
-        }
-      });
-    }, signal);
+    localFiles = await fetchRuntimeFiles(plan, taskId);
     if (isTaskCancelled(taskId)) throw new Error("已取消分离环境安装。");
     speakerInstallProgress(taskId, "正在安装已校验的 PyTorch 和 TorchAudio…");
     await installPythonPackages(pythonPath, localFiles, {
@@ -5214,7 +5267,8 @@ async function ensureWindowsTorch(pythonPath, taskId, flavor, reinstall = false)
   };
   if (reinstall) await install();
   else await ensurePythonDependencies(pythonPath, ["torch", "torchaudio"], packages,
-    { taskId, label: "分离环境 PyTorch", installFn: install });
+    { taskId, label: "分离环境 PyTorch", installFn: install,
+      probeFn: (python, name) => probeRuntimeImport(python, name, taskId) });
   return localFiles;
 }
 
@@ -5229,7 +5283,7 @@ function clearInstalledTorchWheels(files) {
 async function ensureFunAsrDependencies(pythonPath, taskId) {
   const sentinelPath = depsSentinelPathForPython(pythonPath);
   const fingerprint = depsFingerprint(FUNASR_DEPENDENCY_PACKAGES);
-  if (sentinelPath && isDepsSentinelFresh(sentinelPath, "funasr-runtime", fingerprint)) {
+  if (sentinelPath && funAsrRuntimeStatus(pythonPath).ready) {
     return;
   }
   try {
@@ -5246,15 +5300,31 @@ async function ensureFunAsrDependencies(pythonPath, taskId) {
     );
     // Workaround must run BEFORE the funasr install on the pip path (see above);
     // with uv it is a no-op.
-    speakerInstallProgress(taskId, "正在安装 FunASR 依赖…");
+    speakerInstallProgress(taskId, "正在检查 FunASR 环境…");
     await ensureAliyunSdkCoreBuildable(pythonPath, taskId);
+    let staged = [];
     await ensurePythonDependencies(
       pythonPath,
       ["funasr", "modelscope"],
-      wheels ? ["funasr", "modelscope", ...wheels] : FUNASR_RUNTIME_PACKAGES,
-      { taskId, label: "FunASR runtime", timeoutMs: 40 * 60 * 1000 }
+      wheels ? [FUNASR_PACKAGE, "modelscope", ...wheels] : FUNASR_RUNTIME_PACKAGES,
+      { taskId, label: "FunASR runtime", timeoutMs: 40 * 60 * 1000,
+        env: funAsrInstallEnv(),
+        async installFn(python, packages, options) {
+          if (pinned) {
+            const plan = speakerRuntime.funAsrPackagePlan(python, torchWheelDir);
+            if (plan.length) staged = await fetchRuntimeFiles(plan, taskId);
+          }
+          if (isTaskCancelled(taskId)) throw new Error("已取消 FunASR 安装。");
+          speakerInstallProgress(taskId, "正在安装 FunASR 依赖…");
+          await installPythonPackages(python, [...packages, ...staged], options);
+          speakerInstallProgress(taskId, "正在加载 FunASR 验证安装，首次检查可能需要一分钟…");
+        },
+        probeFn: (python, name) => name === "funasr" && installedFunAsrVersion(python) !== FUNASR_VERSION
+          ? "需要安装 " + FUNASR_PACKAGE : probeRuntimeImport(python, name, taskId) }
     );
+    appendTaskLog(taskId, "FunASR " + FUNASR_VERSION + " 已通过导入检查。");
     clearInstalledTorchWheels(wheels);
+    clearInstalledTorchWheels(staged);
   } catch (error) {
     if (sentinelPath) {
       clearDepsSentinel(sentinelPath, "funasr-runtime");
@@ -5264,6 +5334,20 @@ async function ensureFunAsrDependencies(pythonPath, taskId) {
   if (sentinelPath) {
     writeDepsSentinel(sentinelPath, "funasr-runtime", { hash: fingerprint });
   }
+}
+
+// antlr4 (via omegaconf) builds a deeply nested wheel in uv's cache. Long
+// Windows install paths can put its egg-info files beyond MAX_PATH.
+function funAsrInstallEnv() {
+  const env = { UV_HTTP_RETRIES: process.env.UV_HTTP_RETRIES || "6",
+    UV_HTTP_TIMEOUT: process.env.UV_HTTP_TIMEOUT || "120",
+    UV_CONCURRENT_DOWNLOADS: process.env.UV_CONCURRENT_DOWNLOADS || "3" };
+  if (process.platform === "win32" && !process.env.UV_CACHE_DIR) {
+    const short = path.join(os.tmpdir(), "subtitle-uv");
+    const cache = path.join(settingsDir, ".uv-cache");
+    if (cache.length > 65 && short.length < cache.length) env.UV_CACHE_DIR = short;
+  }
+  return env;
 }
 
 // FunASR recognition and FunASR (cam++) diarization may start together when
@@ -5292,7 +5376,7 @@ async function runFunAsrZhAsr({ job, asrConfig, transcriptPath, transcriptJsonPa
 
   const device = getFunAsrDevice();
   appendTaskLog(taskId, `ASR engine: FunASR Paraformer-zh (device=${device})`);
-  setTaskProgress(taskId, 6, "ASR: FunASR Paraformer (Chinese) starting; first run downloads ~1GB of models");
+  setTaskProgress(taskId, 6, "正在加载 Paraformer，首次使用需下载约 2.2 GB 模型…");
 
   const hotwords = loadRuntimeProtectedTerms()
     .map((term) => String(term || "").trim())
@@ -5317,6 +5401,7 @@ async function runFunAsrZhAsr({ job, asrConfig, transcriptPath, transcriptJsonPa
     "--device", device,
     "--max-chars", maxChars
   ];
+  if (asrConfig.diarize) args.push("--dialogue");
   if (hotwords) {
     args.push("--hotwords", hotwords);
   }
@@ -7573,6 +7658,24 @@ function probePythonImport(pythonPath, importName) {
   return detail.slice(-800) || `import probe exited with code ${result.status}`;
 }
 
+// A cold FunASR import can take tens of seconds. Keep the task log, stop
+// controls and health checks responsive while the child loads native DLLs.
+async function probeRuntimeImport(python, name, taskId) {
+  if (isTaskCancelled(taskId)) throw new Error("已取消环境检查。");
+  const code = name === "funasr" ? "from funasr import AutoModel" : "import " + name;
+  const detail = await new Promise(resolve => {
+    const child = childProcess.execFile(python, ["-c", code], {
+      timeout: 90000, windowsHide: true, env: childEnvironment(), encoding: "utf8"
+    }, (error, _stdout, stderr) => {
+      untrackTaskProcess({ taskId }, child);
+      resolve(error ? (stderr.trim() || error.message).slice(-800) : "");
+    });
+    trackTaskProcess({ taskId }, child);
+  });
+  if (isTaskCancelled(taskId)) throw new Error("已取消环境检查。");
+  return detail;
+}
+
 // faster-whisper 1.2.1 decodes audio with av.open(..., metadata_errors=...),
 // which PyAV 19 removed: every transcription then dies with a TypeError.
 // Install PyAV < 19 with it (requirements-asr.lock.txt pins 18.0.0), and probe
@@ -7600,7 +7703,7 @@ async function ensurePythonDependencies(pythonPath, importNames, packageNames, o
   const venvDir = venvDirFromPythonPath(pythonPath);
   const missing = [];
   for (const name of importNames) {
-    let detail = probe(pythonPath, name);
+    let detail = await probe(pythonPath, name);
     if (detail && venvDir && isVcruntimeLoadError(detail)) {
       // Old venvs predate the app-local VC++ runtime: the package is
       // installed but its native DLLs cannot load. Top the venv up from the
@@ -7608,7 +7711,7 @@ async function ensurePythonDependencies(pythonPath, importNames, packageNames, o
       // avoids a pointless multi-GB torch reinstall.
       const toppedUp = ensureVcruntime(venvDir, { taskId: options.taskId, vcredistDir: options.vcredistDir });
       if (toppedUp.length > 0) {
-        detail = probe(pythonPath, name);
+        detail = await probe(pythonPath, name);
         if (!detail) {
           appendTaskLog(options.taskId, `${name} import probe passed after the app-local VC++ runtime top-up.`);
         }
@@ -7636,13 +7739,13 @@ async function ensurePythonDependencies(pythonPath, importNames, packageNames, o
   const stillMissing = [];
   const lastErrorLine = (text) => String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).pop() || "";
   for (const name of importNames) {
-    let detail = probe(pythonPath, name);
+    let detail = await probe(pythonPath, name);
     if (!detail) {
       continue;
     }
     appendTaskLog(options.taskId, `${name} import failed: ${detail}`);
     await new Promise((resolve) => setTimeout(resolve, probeRetryDelayMs));
-    detail = probe(pythonPath, name);
+    detail = await probe(pythonPath, name);
     if (!detail) {
       appendTaskLog(options.taskId, `${name} import probe passed on retry.`);
       continue;
@@ -7684,6 +7787,7 @@ async function installPythonPackages(pythonPath, packageNames, options = {}) {
     if (uvPath) {
       await runProcess(uvPath, ["pip", "install", "--python", pythonPath, ...indexArgs, ...uvIndexStrategyArgs, ...reinstallArgs, ...packageArgs], {
         cwd: root,
+        env: options.env,
         taskId: options.taskId,
         label: options.label || "Python environment",
         timeoutMs: options.timeoutMs || 30 * 60 * 1000
@@ -21666,6 +21770,8 @@ module.exports = {
   splitOnlyExtremeCorrectedSegments,
   autoGlossaryCacheKey,
   ensureFunAsrRuntime,
+  funAsrRuntimeStatus,
+  FUNASR_DEPENDENCY_PACKAGES,
   splitRelocatedSubtitleSegments,
   handleImportSubtitle,
   importSubtitleFile,

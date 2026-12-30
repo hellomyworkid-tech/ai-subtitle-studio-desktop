@@ -481,8 +481,17 @@
                         <span>FunASR 模型</span>
                         <strong>Paraformer-zh</strong>
                       </div>
-                      <p class="settings-note">首次识别时自动下载中文识别、语音检测和标点模型，约 1 GB。中英混说建议用 Whisper。</p>
+                      <p class="settings-note">首次识别时自动下载中文识别、语音检测和标点模型，合计约 2.2 GB。中英混说建议用 Whisper。</p>
                       <p class="settings-note" id="funAsrAutoHint">自动检测到非中文时会改用 Whisper，届时需要本地 Whisper 模型。</p>
+                      <div class="asr-runtime-row">
+                        <span class="settings-note" id="funRuntimeState">正在检查环境…</span>
+                        <div class="asr-model-actions">
+                          <button class="secondary-button" type="button" id="refreshFunRuntime">刷新</button>
+                          <button class="primary-button" type="button" id="installFunRuntime" disabled>安装环境</button>
+                          <button class="secondary-button danger-soft hidden" type="button" id="funRuntimeStop">停止</button>
+                        </div>
+                      </div>
+                      <p class="settings-note" id="funRuntimeNote" role="status"></p>
                     </div>
                     <div class="asr-model-panel cohere-asr-field hidden">
                       <div class="asr-model-row">

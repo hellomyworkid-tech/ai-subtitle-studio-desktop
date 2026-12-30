@@ -66,7 +66,8 @@ test("FunASR and cam++ installs keep the FunASR torch pins", () => {
     assert.ok(!list.includes("torchaudio"), "no unpinned torchaudio");
   }
   const source = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
-  assert.match(source, /\["funasr", "modelscope"\],\s*wheels \? \["funasr", "modelscope", \.\.\.wheels\] : FUNASR_RUNTIME_PACKAGES,/);
+  assert.ok(FUNASR_RUNTIME_PACKAGES.includes("funasr==1.5.0"));
+  assert.match(source, /\["funasr", "modelscope"\],\s*wheels \? \[FUNASR_PACKAGE, "modelscope", \.\.\.wheels\] : FUNASR_RUNTIME_PACKAGES,/);
   const { wheelPlan } = require("../electron/speaker-runtime");
   const pinned = wheelPlan("funasr", "cache").map(file =>
     path.basename(file.destPath).split("+")[0].replace("-", "=="));

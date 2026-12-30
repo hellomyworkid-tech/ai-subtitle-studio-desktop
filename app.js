@@ -188,6 +188,9 @@ const cohereRetryWindows = document.querySelector("#cohereRetryWindows");
 const cohereAsrModel = document.querySelector("#cohereAsrModel");
 const refreshCohereAsrButton = document.querySelector("#refreshCohereAsrButton");
 const funAsrAutoHint = document.querySelector("#funAsrAutoHint");
+const funRuntimeState = document.querySelector("#funRuntimeState");
+const funRuntimeNote = document.querySelector("#funRuntimeNote");
+const installFunRuntime = document.querySelector("#installFunRuntime");
 const asrDeviceField = document.querySelector("#asrDeviceField");
 const xxlEngineAction = document.querySelector("#xxlEngineAction");
 const downloadCohereAsrButton = document.querySelector("#downloadCohereAsrButton");
@@ -419,6 +422,8 @@ let localLlmDownloadInProgress = false;
 let savedLocalLlmModelId = "";
 const COHERE_SUPPORTED_LANGUAGES = new Set(["auto", "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]);
 let latestCohereAsrStatus = null;
+let cohereStatusRequest = 0;
+let cohereStatusError = "";
 let cohereAsrDownloadInProgress = false;
 let speakerModelStatuses = null;
 let speakerModelProbe = 0;
@@ -478,6 +483,8 @@ let preferredWhisperId = "";
 let whisperModelBusy = false;
 let whisperListRequest = 0;
 let lastAsrEngine = "whisper";
+let funStatusRequest = 0;
+let funStatus = null;
 let asrModelCheckFailed = false;
 let utilityProgressTimer = null;
 let taskLogPollTimer = null;
@@ -611,19 +618,23 @@ const startupModelSettings = loadPersistedModelSettings();
 const migratedLocalStyle = loadSubtitleStyleSettings();
 loadExportOutputDir();
 loadExportSettings();
-updateStudioChromeSummaries();
+renderEnvironment();
 updateLiveSubtitlePreviews();
 const startupAppSettings = loadPersistedAppSettings();
-const startupServerCheck = checkServer();
+// Read the saved engine first. A cold FFmpeg or Python check can otherwise
+// occupy the local server until the settings request times out.
+const startupServerCheck = startupAppSettings.then(checkServer);
 // Opened subtitle files use the persisted target language and style.
 const startupSettingsReady = Promise.allSettled([startupModelSettings, startupAppSettings, startupServerCheck]);
 loadRecentJobs();
 refreshAsrModels();
 refreshCohereAsrStatus();
-refreshSpeakerModels();
 refreshLocalLlmStatus();
-refreshDenoiseStatus();
-refreshCudaStatus();
+startupAppSettings.then(() => {
+  refreshSpeakerModels();
+  refreshDenoiseStatus();
+  refreshCudaStatus();
+});
 // Subtitle files opened with the app (Finder "Open With", double-click, a
 // file on the command line): listen first, then take the early arrivals.
 if (window.subtitleBridge?.onOpenSubtitleFiles) {
@@ -985,7 +996,7 @@ function closeModelSettings() {
   settingsBackdrop.classList.add("hidden");
   restoreSettingsBlocksFromDrawer();
   updateWorkflowChrome();
-  updateStudioChromeSummaries();
+  renderEnvironment();
   updateLiveSubtitlePreviews();
 }
 
@@ -2636,7 +2647,10 @@ function installSpeakerRuntime() {
       speakerRuntimeBusy = busy;
       renderSpeakerModelStatus();
     },
-    refresh: refreshSpeakerModels
+    async refresh() {
+      await refreshSpeakerModels();
+      if (engine === "funasr" && activeAsrEngine() === "funasr") await refreshFunRuntime();
+    }
   });
 }
 
@@ -2716,6 +2730,67 @@ async function downloadSpeakerModel() {
   });
 }
 
+function funRuntimeSummary() {
+  if (currentDownload?.buttons.includes(installFunRuntime) && !currentDownload.settled) return "安装中";
+  if (!funStatus) return "检测中";
+  if (funStatus.error) return "检测失败";
+  if (funStatus.ready) return "环境已就绪";
+  if (funStatus.version && funStatus.version !== funStatus.target) return "环境待更新";
+  return funStatus.version ? "环境待修复" : "待安装环境";
+}
+
+function renderFunRuntime() {
+  renderEnvironment();
+  if (currentDownload?.buttons.includes(installFunRuntime)) {
+    restoreDownloadControls(installFunRuntime, false);
+    return;
+  }
+  const { ready, version, target = "1.5.0", error } = funStatus || {};
+  const old = version && version !== target;
+  installFunRuntime.disabled = Boolean(!funStatus || ready || error);
+  installFunRuntime.textContent = ready ? "已安装" : old ? "更新至 " + target : version ? "修复环境" : "安装环境";
+  const state = "FunASR " + (version || target) + " · " + funRuntimeSummary();
+  const message = ready ? "分离开启时按 350 毫秒停顿断句。" : old ? "升级复用本机模型和已有的兼容依赖。" :
+    "首次使用会安装依赖。Windows 全新环境需下载约 720 MB 的主要组件及其他依赖。";
+  setState(funRuntimeState, state, error ? "error" : ready ? "ok" : "");
+  setState(funRuntimeNote, error || message, error ? "error" : "");
+  restoreDownloadControls(installFunRuntime, ready);
+}
+
+async function refreshFunRuntime() {
+  const request = ++funStatusRequest;
+  funStatus = null;
+  renderFunRuntime();
+  let result;
+  try {
+    const response = await fetch("/api/funasr/status");
+    result = await response.json();
+    if (!response.ok || !result?.ok || typeof result.ready !== "boolean") {
+      throw new Error(result?.error || "检查失败，请刷新。");
+    }
+  } catch (error) {
+    result = { error: formatFetchError(error) };
+  }
+  if (request !== funStatusRequest) return;
+  funStatus = result;
+  renderFunRuntime();
+}
+
+function installParaformerRuntime() {
+  return startDownload({
+    buttons: [installFunRuntime],
+    status: funRuntimeNote,
+    title: "FunASR 识别环境",
+    url: "/api/speaker-runtime/install",
+    payload: { engine: "paraformer" },
+    setBusy: renderFunRuntime,
+    async refresh() {
+      await refreshFunRuntime();
+      await refreshSpeakerModels();
+    }
+  });
+}
+
 function updateAsrEngineUi() {
   const selected = normalizeAsrChineseEngine(asrChineseEngine.value);
   const engine = activeAsrEngine();
@@ -2734,6 +2809,7 @@ function updateAsrEngineUi() {
   cudaOption.hidden = cudaOption.disabled = latestCudaStatus?.supported === false;
   if (cudaOption.disabled && asrDevice.value === "cuda") asrDevice.value = "auto";
   if (engine === "cohere") renderCohereAsrStatus();
+  if (engine === "funasr") refreshFunRuntime();
   updateDenoiseUi();
   updateXxlEngineHint();
   updateAudioStage();
@@ -2743,7 +2819,7 @@ asrChineseEngine.addEventListener("change", async () => {
   if (asrChineseEngine.value === "funasr") {
     const confirmed = await showAppConfirm({
       title: "使用 FunASR 识别中文",
-      message: "首次识别中文时会自动下载 Paraformer-zh 和配套模型，约 1 GB。",
+      message: "首次识别中文时会自动下载 Paraformer-zh 和配套模型，合计约 2.2 GB。",
       detail: "中英混说建议使用 Whisper。选择其他源语言时，程序会改用 Whisper。",
       primaryText: "使用 FunASR",
       secondaryText: "取消",
@@ -2770,6 +2846,8 @@ cohereAsrModel?.addEventListener("change", () => {
 });
 refreshCohereAsrButton.addEventListener("click", refreshCohereAsrStatus);
 bindDownload(downloadCohereAsrButton, "cohereStopButton", downloadCohereAsr);
+bindDownload(installFunRuntime, "funRuntimeStop", installParaformerRuntime);
+document.querySelector("#refreshFunRuntime").addEventListener("click", refreshFunRuntime);
 bindDownload(downloadSpeakerModelButton, "speakerModelStopButton", downloadSpeakerModel);
 bindDownload(installSpeakerRuntimeButton, "speakerRuntimeStopButton", installSpeakerRuntime);
 refreshSpeakerModelsButton.addEventListener("click", () => refreshSpeakerModels());
@@ -3611,6 +3689,7 @@ async function transcribeAudio(options = {}) {
     progressBar.style.width = "78%";
   } finally {
     endTask(controller);
+    if (activeAsrEngine() === "funasr") refreshFunRuntime();
   }
 }
 
@@ -5001,7 +5080,7 @@ async function loadPersistedAppSettings() {
     }
     updateAudioStage();
     updateDenoiseUi();
-    updateStudioChromeSummaries();
+    renderEnvironment();
     runExportPreflight();
   } catch {
     setCredentialWarning("asr", "未能读取识别设置，已保留原有配置。");
@@ -5570,6 +5649,7 @@ function renderDownload(item, dock = true) {
   const summary = ended ? [info, note].join(" · ") : locked || !amount ? detail || item.title : info;
   const state = title + (totalBytes && !locked ? " " + pct + "%" : "");
   if (item.status === speakerRuntimeStatus) setState(speakerRuntimeState, title, phase === "failed" ? "error" : "");
+  if (item.status === funRuntimeNote) setState(funRuntimeState, state, phase === "failed" ? "error" : "");
   if (item.status === speakerModelStatus) setState(speakerModelState, title, phase === "failed" ? "error" : "");
   for (const button of item.buttons) {
     button.disabled = pending || locked;
@@ -5890,7 +5970,14 @@ function recognitionSettings() {
 }
 
 function recognitionRequirement() {
+  if (activeAsrEngine() === "funasr" && funStatus?.error) {
+    return { message: "无法检测 FunASR 环境，请刷新重试。", target: document.querySelector("#refreshFunRuntime") };
+  }
+  if (activeAsrEngine() === "funasr" && funStatus && !funStatus.ready) {
+    return { message: "需准备 FunASR " + (funStatus.target || "1.5.0") + " 环境，首次识别时也会自动安装。", target: installFunRuntime };
+  }
   if (isCohereAsrSelectedAndSupported()) {
+    if (cohereStatusError) return { message: "无法检测 Cohere 模型，请刷新重试。", target: refreshCohereAsrButton };
     const runtime = latestCohereAsrStatus?.runtime;
     if (runtime?.supported === false) {
       return { message: "本机不支持 Cohere，请切换识别引擎。", target: asrChineseEngine };
@@ -5966,6 +6053,7 @@ function systemHealth() {
 }
 
 function renderEnvironment() {
+  renderEngineLabels();
   const [tone, summary] = systemHealth();
   const asrIssue = recognitionRequirement();
   const issue = stepRequirement(asrIssue);
@@ -6151,7 +6239,9 @@ async function restoreJob(job) {
   currentBilingualAssFile = job.bilingualAssFile || null;
   currentTranslatedVttFile = job.translatedVttFile || null;
   currentBilingualVttFile = job.bilingualVttFile || null;
-  if (job.asrConfig) {
+  // Historical results remain readable even when their engine was retired.
+  // In that case keep the user's current recognition settings.
+  if (job.asrConfig && (!job.asrConfig.chineseEngine || isCurrentAsrEngine(job.asrConfig.chineseEngine))) {
     restoreWhisperSelection(job.asrConfig.model);
     asrLanguage.value = normalizeAsrLanguage(job.asrConfig.language);
     if (asrChineseEngine) {
@@ -6423,7 +6513,7 @@ function applyAsrSettings(saved = {}) {
 function saveAsrSettings() {
   storeBrowserAsrSettings();
   scheduleAppSettingsSave();
-  updateStudioChromeSummaries();
+  renderEnvironment();
 }
 
 function getAsrSettings() {
@@ -6466,10 +6556,14 @@ function normalizeAsrMaxSpeakers(value) {
   return number === 0 || (number >= 2 && number <= 12) ? number : 0;
 }
 
+function modelDiskState(model) {
+  return model?.downloaded ? "已下载" : model?.partialBytes ? "部分下载" : "未下载";
+}
+
 function asrModelOptionLabel(model) {
   const label = model.recommended ? `${model.label}（推荐）` : model.label;
   const size = model.size?.replace(/^~/, "约 ");
-  return [label, size, model.downloaded ? "已下载" : "未下载"].filter(Boolean).join(" · ");
+  return [label, size, modelDiskState(model)].filter(Boolean).join(" · ");
 }
 
 function normalizeAsrModel(value) {
@@ -6482,14 +6576,12 @@ function normalizeAsrLanguage(value) {
   return allowed.has(value) ? value : "auto";
 }
 
+function isCurrentAsrEngine(value) {
+  return ["whisper", "cohere", "funasr"].includes(value);
+}
+
 function normalizeAsrChineseEngine(value) {
-  if (value === "funasr") {
-    return "funasr";
-  }
-  if (value === "cohere") {
-    return "cohere";
-  }
-  return "whisper";
+  return isCurrentAsrEngine(value) ? value : "whisper";
 }
 
 function normalizeCohereAsrModel(value) {
@@ -6596,7 +6688,7 @@ function updateAsrSelectionStatus() {
     setState(whisperDownloadStatus, "已下载 " + cudaSize(model.partialBytes) + "，可继续下载。");
   }
   restoreDownloadControls(downloadAsrButton, model?.downloaded);
-  updateStudioChromeSummaries();
+  renderEnvironment();
 }
 
 async function refreshAsrModels(models) {
@@ -6608,7 +6700,7 @@ async function refreshAsrModels(models) {
     if (!models) {
       const response = await fetch("/api/asr-models");
       const result = await response.json();
-      if (!response.ok) throw new Error(result.error || "检查模型失败");
+      if (!response.ok || result?.ok === false) throw new Error(result?.error || "检查模型失败");
       models = result.models;
     }
     if (request !== whisperListRequest) return;
@@ -6629,6 +6721,9 @@ async function refreshAsrModels(models) {
     if (request !== whisperListRequest) return;
     asrModelStatus.textContent = formatFetchError(error);
     asrModelCheckFailed = true;
+    whisperModels = null;
+    asrModel.innerHTML = "";
+    asrModel.value = "";
     updateAsrSelectionStatus();
   }
 }
@@ -7262,7 +7357,7 @@ async function loadPersistedModelSettings() {
         else inactiveModelProfiles.set(name, profile);
       }
       updateLlmConfigAlert();
-      updateStudioChromeSummaries();
+      renderEnvironment();
       return;
     }
     // The two old single-provider stores may have last saved different
@@ -7324,7 +7419,7 @@ function applyModelSettings(saved) {
   translationGlossary.value = settings.glossary || "";
   if (llmSkipMusicTranslation) llmSkipMusicTranslation.checked = settings.skipMusicTranslation === true;
   updateLlmConfigAlert();
-  updateStudioChromeSummaries();
+  renderEnvironment();
 }
 
 // Inactive connections are part of the settings store only. Translation,
@@ -7355,7 +7450,7 @@ function writeCurrentModelSettings() {
   } else {
     modelSettingsWrite = modelSettingsWrite.then(() => persistSettings("model", "/api/model-settings", settings));
   }
-  updateStudioChromeSummaries();
+  renderEnvironment();
 }
 
 function toLocalModelSettings(settings) {
@@ -7465,7 +7560,7 @@ function renderCohereAsrOptions({ preferLocal = false } = {}) {
   if (!models.length) return;
   const selected = chooseAsrModel(models, savedCohereAsrModelId, { preferLocal });
   cohereAsrModel.innerHTML = models.map(model => {
-    const state = model.downloaded ? "已下载" : model.partialBytes ? "部分下载" : "未下载";
+    const state = modelDiskState(model);
     const label = [cohereModelName(model), formatLocalLlmSize(model.bytes), model.recommended ? "推荐" : "", state]
       .filter(Boolean).join(" · ");
     return `<option value="${escapeHtml(model.id)}">${escapeHtml(label)}</option>`;
@@ -7516,7 +7611,7 @@ function renderCohereDevice() {
 
 function renderCohereAsrStatus() {
   renderCohereDevice();
-  updateStudioChromeSummaries();
+  renderEnvironment();
   const model = getCohereAsrModelInfo();
   const runtime = latestCohereAsrStatus?.runtime;
   const unsupported = runtime?.supported === false;
@@ -7524,8 +7619,9 @@ function renderCohereAsrStatus() {
   cohereAsrModel.disabled = busy || unsupported || !model;
   refreshCohereAsrButton.disabled = busy;
   if (unsupported || !model) {
-    cohereAsrStatus.textContent = !latestCohereAsrStatus ? "正在检查本机模型…" :
-      unsupported ? "当前平台暂不支持 Cohere。" : "未找到可用模型，请刷新列表。";
+    setState(cohereAsrStatus, cohereStatusError || (!latestCohereAsrStatus ? "正在检查本机模型…" :
+      unsupported ? "当前平台暂不支持 Cohere。" : "未找到可用模型，请刷新列表。"), cohereStatusError ? "error" : "");
+    if (cohereStatusError) setState(cohereDeviceStatus, "GPU 检测失败，请刷新重试。", "error");
     downloadCohereAsrButton.disabled = deleteCohereAsrButton.disabled = true;
     downloadCohereAsrButton.hidden = deleteCohereAsrButton.hidden = true;
     return;
@@ -7556,24 +7652,28 @@ function renderCohereAsrStatus() {
 }
 
 async function refreshCohereAsrStatus() {
+  const request = ++cohereStatusRequest;
   try {
     const response = await fetch("/api/crisp-asr/status");
     const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || "Cohere 引擎检测失败");
+    if (request !== cohereStatusRequest) return null;
+    if (!response.ok || result?.ok === false || !result?.runtime || !Array.isArray(result.models)) {
+      throw new Error(result?.error || "Cohere 引擎检测失败");
     }
     const preferLocal = !getCohereAsrModels().length;
+    cohereStatusError = "";
     latestCohereAsrStatus = result;
+    if (!result.models.length) cohereAsrModel.innerHTML = "";
     renderCohereAsrOptions({ preferLocal });
     renderCohereAsrStatus();
     return result;
   } catch (error) {
-    if (cohereAsrStatus) {
-      cohereAsrStatus.textContent = formatFetchError(error);
-      latestCohereAsrStatus = null;
-      renderCohereDevice();
-      setState(cohereDeviceStatus, "GPU 检测失败，请刷新重试。", "error");
-    }
+    if (request !== cohereStatusRequest) return null;
+    cohereStatusError = formatFetchError(error);
+    latestCohereAsrStatus = null;
+    cohereAsrModel.innerHTML = "";
+    cohereAsrModel.value = "";
+    renderCohereAsrStatus();
     return null;
   }
 }
@@ -8725,12 +8825,30 @@ function updateLiveSubtitlePreviews() {
   }
 }
 
-function updateStudioChromeSummaries() {
-  renderEnvironment();
-  const whisperLabel = asrModelCheckFailed ? "检测失败" : !whisperModels ? "检测中"
-    : whisperModelReady() ? asrModel.value : `${asrModel.value || ""} 未下载`.trim();
-  const asrLabel = usesWhisper() ? `Whisper ${whisperLabel}`
-    : isCohereAsrSelectedAndSupported() ? `Cohere ${cohereModelName(getCohereAsrModelInfo())}` : "FunASR Paraformer-zh";
+function recognitionSummary() {
+  const engine = activeAsrEngine();
+  if (engine === "funasr") return "Paraformer-zh · " + funRuntimeSummary();
+  if (engine === "cohere") {
+    if (cohereStatusError) return "Cohere 检测失败";
+    if (!latestCohereAsrStatus) return "Cohere 检测中";
+    const { runtime } = latestCohereAsrStatus;
+    if (runtime?.supported === false) return "Cohere 不支持";
+    const model = getCohereAsrModelInfo();
+    if (!model) return "Cohere 无可用模型";
+    const state = cohereAsrDownloadInProgress ? (model.downloaded ? "安装中" : "下载中")
+      : model.downloaded && !runtime?.installed ? "待装引擎" : modelDiskState(model);
+    return "Cohere " + cohereModelName(model) + " " + state;
+  }
+  if (asrModelCheckFailed) return "Whisper 检测失败";
+  if (!whisperModels) return "Whisper 检测中";
+  const model = selectedWhisperModel();
+  const state = whisperModelBusy ? (currentDownload?.buttons.includes(downloadAsrButton) ? "下载中" : "删除中")
+    : modelDiskState(model);
+  return ["Whisper", model?.id, state].filter(Boolean).join(" ");
+}
+
+function renderEngineLabels() {
+  const asrLabel = recognitionSummary();
   const providerVal = llmProvider?.value || "gemini";
   const providerLabels = {
     local: "\u672c\u5730\u7ffb\u8bd1",
@@ -8743,11 +8861,8 @@ function updateStudioChromeSummaries() {
   };
   const llmLabel = providerLabels[providerVal] || providerVal;
   const combined = `${asrLabel} · ${llmLabel}`;
-  if (topbarEngineLabel) {
-    topbarEngineLabel.textContent = combined;
-  }
-  if (footerEngineSummary) {
-    footerEngineSummary.textContent = combined;
+  for (const label of [topbarEngineLabel, footerEngineSummary]) {
+    if (label && label.textContent !== combined) label.title = label.textContent = combined;
   }
 }
 

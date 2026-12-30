@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
-const { wheelPlan, wheelStatus, fetchWheels, hasPinnedRuntime } = require("../electron/speaker-runtime");
+const { wheelPlan, wheelStatus, fetchWheels, hasPinnedRuntime, funAsrPackagePlan } = require("../electron/speaker-runtime");
 
 function temporary(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-pytorch-"));
@@ -26,6 +26,22 @@ test("Windows wheels are pinned to matching builds and include sizes above 2 GiB
     if (key === "cu121") assert.equal(wheelStatus(plan).totalBytes, 2453463384);
     if (key.startsWith("cu")) assert.ok(wheelStatus(plan).totalBytes > 2 ** 31);
   }
+});
+
+test("a clean FunASR install can resume the large PyPI packages without replacing a working stack", t => {
+  const dir = temporary(t);
+  const python = path.join(dir, "Scripts", "python.exe");
+  const site = path.join(dir, "Lib", "site-packages");
+  fs.mkdirSync(site, { recursive: true });
+  const plan = funAsrPackagePlan(python, dir);
+  assert.equal(wheelStatus(plan).totalBytes, 132942853);
+  for (const file of plan) {
+    assert.equal(new URL(file.urls[0]).hostname, "files.pythonhosted.org");
+    assert.ok(file.httpsOnly && file.urls[0].endsWith("/" + path.basename(file.destPath)));
+    assert.match(file.sha256, /^[a-f0-9]{64}$/);
+  }
+  fs.mkdirSync(path.join(site, "numpy-2.2.0.dist-info"));
+  assert.deepEqual(funAsrPackagePlan(python, dir), []);
 });
 
 test("the wheel path only applies to Win x64 Python 3.12 virtual environments", t => {

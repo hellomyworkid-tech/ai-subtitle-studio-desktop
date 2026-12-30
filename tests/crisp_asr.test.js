@@ -328,6 +328,37 @@ test("runtimeStatus on darwin does not synchronously run --diagnostics (avoids 2
   }
 });
 
+test("overlapping status checks share a nonblocking Vulkan probe and update the inference cache", async () => {
+  const dir = makeTempDir();
+  try {
+    const vk = path.join(dir, "crispasr.exe");
+    fs.writeFileSync(vk, "");
+    let calls = 0;
+    let finish;
+    const execFile = (binary, args, options, callback) => {
+      assert.equal(binary, vk);
+      assert.deepEqual(args, ["--diagnostics"]);
+      assert.equal(options.windowsHide, true);
+      calls++;
+      finish = callback;
+    };
+    const a = crispAsr.refreshCrispAsrDevices(vk, { execFile });
+    const b = crispAsr.refreshCrispAsrDevices(vk, { execFile });
+    assert.equal(calls, 1);
+    finish(null, "", "ggml_vulkan: 0 = Discrete | uma: 0");
+    const devices = await a;
+    assert.equal(devices[0].backend, "vulkan");
+    assert.deepEqual(await b, devices);
+    assert.deepEqual(crispAsr.probeCrispAsrDevices(vk, { spawnSync: () => ({ stdout: "" }) }), devices);
+    const retry = crispAsr.refreshCrispAsrDevices(vk, { execFile });
+    assert.equal(calls, 2);
+    finish(new Error("timeout"));
+    assert.deepEqual(await retry, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("Windows explicit GPU uses the preferred adapter and never silently retries on CPU", async () => {
   const dir = makeTempDir("crisp-win-gpu-");
   try {

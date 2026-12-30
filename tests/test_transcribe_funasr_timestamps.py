@@ -18,6 +18,14 @@ SPEC.loader.exec_module(funasr)
 
 
 class FunAsrTimestampAlignmentTests(unittest.TestCase):
+    def test_dialogue_only_splits_at_real_pauses(self):
+        stamps = [[0, 200], [200, 500], [850, 1150], [1150, 1300]]
+        self.assertEqual(funasr.build_cues("请进好的", stamps, 20, 1300, dialogue=True),
+                         [[0, 500, "请进"], [850, 1300, "好的"]])
+        self.assertEqual(len(funasr.build_cues("请进好的", stamps, 20, 1300)), 1)
+        stamps[2][0] = 849
+        self.assertEqual(len(funasr.build_cues("请进好的", stamps, 20, 1300, dialogue=True)), 1)
+
     def test_an_english_word_takes_one_timestamp(self):
         text = "我买了 iPhone 然后。还有“PPT”和3台电脑！"
         # 我 买 了 iPhone 然 后 | 还 有 PPT 和 3 台 电 脑

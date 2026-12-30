@@ -108,6 +108,7 @@ const GITHUB_MIRROR_PREFIXES = ["", "https://ghproxy.net/", "https://gh-proxy.co
 const UNUSED_WINDOWS_VULKAN_FILES = new Set(["whisper.dll", "crispasr-quantize.exe"]);
 
 const diagnosticsCache = new Map();
+const pendingDiagnostics = new Map();
 
 function platformKey(platform = process.platform, arch = process.arch) {
   return `${platform}-${arch}`;
@@ -449,26 +450,50 @@ function chooseBestVulkanDevice(devices) {
   return vulkanDevices.find((d) => d.uma === false) || vulkanDevices[0];
 }
 
-function probeCrispAsrDevices(binaryPath, { spawnSync = childProcess.spawnSync, refresh = false } = {}) {
-  if (!binaryPath || !fs.existsSync(binaryPath)) {
-    return [];
-  }
-  let cacheKey = binaryPath;
+function diagnosticsKey(binaryPath) {
   try {
     const stat = fs.statSync(binaryPath);
-    cacheKey = `${binaryPath}:${stat.size}:${stat.mtimeMs}`;
-  } catch {}
+    return `${binaryPath}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return "";
+  }
+}
+
+function diagnosticsOptions(binaryPath) {
+  return { cwd: path.dirname(binaryPath), encoding: "utf8", windowsHide: true, timeout: 15000 };
+}
+
+// A cold Vulkan probe can take longer than the renderer's settings timeout.
+// Share overlapping refreshes without blocking other local HTTP requests.
+async function refreshCrispAsrDevices(binaryPath, { execFile = childProcess.execFile } = {}) {
+  const key = diagnosticsKey(binaryPath);
+  if (!key) return [];
+  if (pendingDiagnostics.has(key)) return pendingDiagnostics.get(key);
+  const pending = new Promise((resolve, reject) => {
+    execFile(binaryPath, ["--diagnostics"], diagnosticsOptions(binaryPath), (error, stdout, stderr) => {
+      if (error) return reject(error);
+      resolve(parseCrispAsrDiagnostics(`${stdout || ""}\n${stderr || ""}`));
+    });
+  }).then(devices => {
+    if (diagnosticsKey(binaryPath) === key) diagnosticsCache.set(key, devices);
+    return devices;
+  }).catch(() => {
+    diagnosticsCache.delete(key);
+    return [];
+  }).finally(() => pendingDiagnostics.delete(key));
+  pendingDiagnostics.set(key, pending);
+  return pending;
+}
+
+function probeCrispAsrDevices(binaryPath, { spawnSync = childProcess.spawnSync, refresh = false } = {}) {
+  const cacheKey = diagnosticsKey(binaryPath);
+  if (!cacheKey) return [];
   if (refresh) diagnosticsCache.delete(cacheKey);
   if (diagnosticsCache.has(cacheKey)) {
     return diagnosticsCache.get(cacheKey);
   }
   try {
-    const result = spawnSync(binaryPath, ["--diagnostics"], {
-      cwd: path.dirname(binaryPath),
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 15000
-    });
+    const result = spawnSync(binaryPath, ["--diagnostics"], diagnosticsOptions(binaryPath));
     const combined = `${result.stdout || ""}\n${result.stderr || ""}`;
     const devices = parseCrispAsrDiagnostics(combined);
     diagnosticsCache.set(cacheKey, devices);
@@ -2018,6 +2043,7 @@ module.exports = {
   parseCrispAsrDiagnostics,
   chooseBestVulkanDevice,
   probeCrispAsrDevices,
+  refreshCrispAsrDevices,
   runtimeStatus,
   listCrispAsrModels,
   hasNonAscii,

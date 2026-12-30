@@ -25,6 +25,7 @@ process.env.APP_DATA_DIR = APP_DATA_DIR;
 
 const {
   countActiveWork,
+  sanitizeAppSettings,
   registerLlmAbortController,
   unregisterLlmAbortController,
   hasPyannoteModelCache,
@@ -32,6 +33,7 @@ const {
   readDiarizationTurnsFile,
   depsFingerprint,
   ensureFunAsrDependencies,
+  funAsrRuntimeStatus,
   ensureDiarizationDependencies,
   DIARIZATION_DEPENDENCY_PACKAGES,
   ensurePyannoteDependencies,
@@ -46,6 +48,21 @@ const {
   maskTokenForLog,
   venvPythonPath
 } = require("../server.js");
+
+test("retired ASR choices fall back to Whisper without a local Cohere installation", () => {
+  for (const chineseEngine of ["sensevoice", "funasr-nano"]) {
+    const { asr } = sanitizeAppSettings({ asr: {
+      chineseEngine, language: "ja", model: "large-v3", diarize: true, standardDiarize: false
+    } });
+    assert.equal(asr.chineseEngine, "whisper");
+    assert.equal(asr.diarize, false);
+    assert.equal(asr.language, "ja");
+    assert.equal(asr.model, "large-v3");
+  }
+  for (const chineseEngine of ["funasr", "cohere", "whisper"]) {
+    assert.equal(sanitizeAppSettings({ asr: { chineseEngine } }).asr.chineseEngine, chineseEngine);
+  }
+});
 
 // The app-local VC++ runtime top-up and its install hint only exist on Windows.
 const vcruntimeOnly = { skip: process.platform !== "win32" && "Windows-only: app-local VC++ runtime" };
@@ -172,9 +189,21 @@ function writeSentinel(sentinelPath, key, hash, extra = {}) {
 
 test("ensureFunAsrDependencies: a fresh sentinel skips every import probe", async () => {
   const { pythonPath, sentinelPath } = makeFakeVenv();
-  writeSentinel(sentinelPath, "funasr-runtime", depsFingerprint(["torch", "torchaudio", "funasr", "modelscope", "aliyun-python-sdk-core"]));
+  const site = path.join(path.dirname(sentinelPath), process.platform === "win32" ? "Lib" : "lib/python3.12", "site-packages");
+  fs.mkdirSync(path.join(site, "funasr"), { recursive: true });
+  fs.writeFileSync(path.join(site, "funasr", "__init__.py"), "");
+  fs.mkdirSync(path.join(site, "funasr-1.5.0.dist-info"));
+  fs.writeFileSync(path.join(site, "funasr-1.5.0.dist-info", "METADATA"), "Version: 1.5.0\n");
+  writeSentinel(sentinelPath, "funasr-runtime", depsFingerprint(["torch", "torchaudio", "funasr==1.5.0", "modelscope", "aliyun-python-sdk-core"]));
   // Resolves without touching the (deliberately broken) interpreter.
   await ensureFunAsrDependencies(pythonPath, "infra-sentinel-funasr");
+  assert.equal(funAsrRuntimeStatus(pythonPath).ready, true);
+  // Downgrading the package independently must invalidate even a fresh marker.
+  fs.writeFileSync(path.join(site, "funasr-1.5.0.dist-info", "METADATA"), "Version: 1.4.30\n");
+  assert.equal(funAsrRuntimeStatus(pythonPath).version, "1.4.30");
+  assert.equal(funAsrRuntimeStatus(pythonPath).ready, false);
+  fs.unlinkSync(path.join(site, "funasr", "__init__.py"));
+  assert.equal(funAsrRuntimeStatus(pythonPath).version, "");
 });
 
 test("ensureFunAsrDependencies: without a sentinel it really probes (and fails on a broken venv)", async () => {
@@ -385,6 +414,24 @@ function readTaskLogFile(taskId) {
   const logPath = path.join(APP_DATA_DIR, "logs", `task-${taskId}.log`);
   return fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
 }
+
+test("ensurePythonDependencies waits for background import checks before installing or marking ready", async () => {
+  let installed = false;
+  let probes = 0;
+  await ensurePythonDependencies("fake-python", ["funasr"], ["funasr==1.5.0"], {
+    taskId: "infra-async-import",
+    probeFn: async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      probes++;
+      return installed ? "" : "old version";
+    },
+    installFn: async () => {
+      assert.equal(probes, 1);
+      installed = true;
+    }
+  });
+  assert.equal(probes, 2);
+});
 
 test("ensurePythonDependencies: a failed post-install probe logs the stderr tail and retries once", async () => {
   const taskId = "infra-probe-retry-log";

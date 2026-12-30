@@ -66,6 +66,7 @@ SENT_END = set("。！？?!…")
 SOFT_CUT = set("，、,；;：:")
 
 MIN_CUE_MS = 200
+DIALOGUE_PAUSE_MS = 350
 
 
 def wav_duration_ms(path):
@@ -161,7 +162,7 @@ def non_punct_len(chars):
     return sum(1 for ch in chars if ch not in PUNCT)
 
 
-def build_cues(text, timestamp, max_chars, total_ms):
+def build_cues(text, timestamp, max_chars, total_ms, dialogue=False):
     """Split punctuated text into subtitle cues using per-token timestamps.
 
     Each Chinese character, digit or English word consumes one timestamp
@@ -194,6 +195,10 @@ def build_cues(text, timestamp, max_chars, total_ms):
             else:
                 start_ms = cur_end if cur_end is not None else 0
                 end_ms = start_ms + MIN_CUE_MS
+            # VAD can return multiple turns in a single punctuated result.
+            # Preserve a real pause even if the punctuator omitted a stop.
+            if dialogue and cur_end is not None and start_ms - cur_end >= DIALOGUE_PAUSE_MS:
+                flush()
             if cur_start is None:
                 cur_start = start_ms
             cur_end = end_ms
@@ -319,6 +324,7 @@ def main():
     parser.add_argument("--out", required=True, help="Output SRT path.")
     parser.add_argument("--json-out", required=True, help="Sidecar JSON path.")
     parser.add_argument("--device", default="cpu", help="cpu or cuda.")
+    parser.add_argument("--dialogue", action="store_true", help="Use shorter VAD endpoints for speaker separation.")
     parser.add_argument("--max-chars", type=int, default=20, help="Soft cue length (CJK chars).")
     parser.add_argument("--hotwords", default="", help="Space-separated bias terms.")
     args = parser.parse_args()
@@ -359,6 +365,7 @@ def main():
         model = AutoModel(
             model="paraformer-zh",
             vad_model="fsmn-vad",
+            **({"vad_kwargs": {"max_end_silence_time": DIALOGUE_PAUSE_MS}} if args.dialogue else {}),
             punc_model="ct-punc",
             device=args.device,
             disable_update=True,
@@ -384,7 +391,7 @@ def main():
         print(json.dumps({"ok": False, "error": "FunASR produced empty text."}, ensure_ascii=False), file=sys.stderr)
         return 43
 
-    cues = build_cues(text, timestamp, args.max_chars, total_ms)
+    cues = build_cues(text, timestamp, args.max_chars, total_ms, dialogue=args.dialogue)
     if not cues:
         print(json.dumps({"ok": False, "error": "FunASR produced no cues."}, ensure_ascii=False), file=sys.stderr)
         return 46
@@ -396,6 +403,9 @@ def main():
 
     words = build_word_entries(text, timestamp)
     sidecar = build_sidecar_payload(segments, words)
+    sidecar["duration"] = total_ms / 1000
+    if args.dialogue:
+        sidecar["dialoguePauseMs"] = DIALOGUE_PAUSE_MS
     with open(args.json_out, "w", encoding="utf-8") as handle:
         json.dump(sidecar, handle, ensure_ascii=False)
 

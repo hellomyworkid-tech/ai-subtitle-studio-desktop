@@ -47,6 +47,8 @@ In **Settings → Speech recognition**, select an engine, then a model. All thre
 | [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | Long interviews and lectures in languages such as Chinese, English, Japanese and Korean | Fast transcription, with options for integrated graphics and CPUs | Supports 14 languages. Nano sacrifices some accuracy. |
 | [FunASR Paraformer-zh](https://huggingface.co/funasr/paraformer-zh) | Mandarin lectures and podcasts | Optimized for Mandarin and fast on a CPU | Can mishear English words when speakers switch languages frequently |
 
+- Install or update **Paraformer** to FunASR 1.5.0 in the recognition settings. With speaker diarization enabled, a 350 ms pause can separate a short reply from the preceding sentence.
+
 - **Whisper** — Start with `small`. Try `tiny` or `base` for a quick preview, or `medium`, `large-v2` or `large-v3` for higher accuracy.
 - **Cohere** — Choose `Q5_K` for accuracy, `Q4_K` for integrated graphics or limited VRAM, or `Nano Q8_0` for CPU-only use.
 

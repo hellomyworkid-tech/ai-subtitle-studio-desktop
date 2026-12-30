@@ -340,6 +340,72 @@ test("the page starts cleanly with Cohere ASR saved, binds buttons, and keeps th
   assert.equal(page.element("#downloadCohereAsrButton").disabled, true);
 });
 
+function assertEngineLabels(page, expected) {
+  const top = page.element("#topbarEngineLabel").textContent;
+  assert.match(top, expected);
+  assert.equal(page.element("#footerEngineSummary").textContent, top);
+}
+
+test("engine labels track a late Cohere check, the selected model and recovery after a failed refresh", async () => {
+  const asr = { chineseEngine: "cohere", cohereModel: "cohere-2-q5_k", language: "auto" };
+  const { page, sandbox } = startPage({ savedAsrSettings: asr, responses: {
+    "/api/app-settings": { ok: true, settings: { asr } }
+  } });
+  await settle();
+  assertEngineLabels(page, /Cohere 检测中/);
+  const status = cohereStatus();
+  status.models[1].downloaded = false;
+  sandbox.fetch = async () => ({ ok: true, json: async () => status });
+  await sandbox.refreshCohereAsrStatus();
+  assertEngineLabels(page, /Q5_K 已下载/);
+  assert.match(page.element("#cohereAsrStatus").textContent, /模型与引擎已就绪/);
+  page.element("#cohereAsrModel").value = status.models[1].id;
+  page.listeners("#cohereAsrModel").change[0]();
+  assertEngineLabels(page, /Q4_K 未下载/);
+  status.models[1].partialBytes = 1024;
+  await sandbox.refreshCohereAsrStatus();
+  assertEngineLabels(page, /Q4_K 部分下载/);
+  status.models[1].downloaded = true;
+  status.runtime.installed = false;
+  await sandbox.refreshCohereAsrStatus();
+  assertEngineLabels(page, /Q4_K 待装引擎/);
+  sandbox.fetch = async () => ({ ok: false, json: async () => ({ error: "检测异常" }) });
+  await sandbox.refreshCohereAsrStatus();
+  assertEngineLabels(page, /Cohere 检测失败/);
+  assert.equal(page.element("#cohereAsrModel").innerHTML, "");
+  let stale;
+  sandbox.fetch = () => new Promise(resolve => { stale = resolve; });
+  const first = sandbox.refreshCohereAsrStatus();
+  sandbox.fetch = async () => ({ ok: true, json: async () => cohereStatus() });
+  await sandbox.refreshCohereAsrStatus();
+  stale({ ok: true, json: async () => cohereStatus({ downloaded: false }) });
+  await first;
+  assertEngineLabels(page, /Q4_K 已下载/);
+});
+
+test("Paraformer shows its installed version, upgrade action and repair state", async () => {
+  const asr = { chineseEngine: "funasr", language: "zh" };
+  const status = { ok: true, ready: false, version: "1.4.30", target: "1.5.0" };
+  const { page, sandbox } = startPage({ savedAsrSettings: asr, responses: {
+    "/api/app-settings": { ok: true, settings: { asr } }, "/api/funasr/status": status
+  } });
+  await settle();
+  const button = page.element("#installFunRuntime");
+  assertEngineLabels(page, /Paraformer-zh · 环境待更新/);
+  assert.match(page.element("#funRuntimeState").textContent, /1\.4\.30.*待更新/);
+  assert.equal(button.textContent, "更新至 1.5.0");
+  assert.equal(button.disabled, false);
+  status.version = status.target;
+  await sandbox.refreshFunRuntime();
+  assert.equal(button.textContent, "修复环境");
+  assertEngineLabels(page, /Paraformer-zh · 环境待修复/);
+  status.ready = true;
+  await sandbox.refreshFunRuntime();
+  assert.equal(button.disabled, true);
+  assert.match(page.element("#funRuntimeState").textContent, /1\.5\.0.*已就绪/);
+  assertEngineLabels(page, /Paraformer-zh · 环境已就绪/);
+});
+
 test("Cohere displays the preferred local GPU, keeps its own choice and handles device changes", async () => {
   const status = cohereStatus();
   status.runtime.preferredBackend = "vulkan:1";
@@ -410,6 +476,7 @@ test("the environment shortcut follows Settings, opens the runtime panel and ref
   assert.match(html.slice(0, html.indexOf("</header>")), /id="modelSettingsButton"[\s\S]+id="envHealthButton"/);
   assert.equal(html.match(/id="envHealthButton"/g).length, 1);
   const { page, sandbox } = startPage({ responses: {
+    "/api/app-settings": { ok: true, settings: null },
     "/api/cuda-status": { hasNvidiaGpu: true, cudaInstalled: false }
   } });
   const button = page.element("#envHealthButton");
@@ -440,6 +507,7 @@ test("the environment shortcut follows Settings, opens the runtime panel and ref
 
 test("missing FFmpeg is actionable before extraction and export, without blocking cached audio or subtitle editing", async () => {
   const { page, sandbox } = startPage({ responses: {
+    "/api/app-settings": { ok: true, settings: null },
     "/api/health": { ffmpeg: false }, "/api/ffmpeg-status": { installed: false }
   } });
   const run = expression => vm.runInContext(expression, sandbox);
@@ -475,6 +543,7 @@ test("missing FFmpeg is actionable before extraction and export, without blockin
 
 test("the recognition hint follows the selected engine, language and dependencies", async () => {
   const { page, sandbox } = startPage({ responses: {
+    "/api/app-settings": { ok: true, settings: null },
     "/api/health": { ffmpeg: true },
     "/api/asr-models": { models: [] },
     "/api/xxl-engine/status": { installed: false, supported: true },
@@ -525,7 +594,10 @@ test("batch jobs check FFmpeg only for files that need extraction and for video 
 });
 
 test("a late or failed environment check never replaces a newer result or claims a missing installation", async () => {
-  const { page, sandbox } = startPage({ responses: { "/api/cuda-status": { hasNvidiaGpu: false } } });
+  const { page, sandbox } = startPage({ responses: {
+    "/api/app-settings": { ok: true, settings: null }, "/api/cuda-status": { hasNvidiaGpu: false }
+  } });
+  await settle();
   let finish;
   sandbox.fetch = () => new Promise(resolve => { finish = resolve; });
   const late = sandbox.checkServer();
@@ -543,6 +615,9 @@ test("a late or failed environment check never replaces a newer result or claims
 
 test("the engine is selected first and only the effective engine's model is offered", async () => {
   const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  const picker = html.match(/<select[^>]*id="asrChineseEngine"[^>]*>([\s\S]*?)<\/select>/)[1];
+  assert.deepEqual([...picker.matchAll(/<option value="([^"]+)"/g)].map(match => match[1]).sort(),
+    ["cohere", "funasr", "whisper"]);
   for (const model of ['id="asrModel"', 'id="cohereAsrModel"', 'class="asr-fixed-model"']) {
     assert.ok(html.indexOf('id="asrChineseEngine"') < html.indexOf(model));
   }
@@ -605,7 +680,7 @@ test("the unified Whisper picker prefers a local model, then a recommendation, a
   assert.equal(local.page.element("#deleteAsrModelButton").hidden, true);
   assert.equal(local.sandbox.whisperModelReady(), false);
   assert.match(local.sandbox.recognitionRequirement().message, /large-v3/);
-  assert.match(local.page.element("#topbarEngineLabel").textContent, /large-v3 未下载/);
+  assertEngineLabels(local.page, /large-v3 未下载/);
   vm.runInContext('currentJobId = "audio"; currentStage = "audio-extracted"', local.sandbox);
   await local.sandbox.transcribeAudio();
   assert.match(local.page.element("#taskDetail").textContent, /large-v3/);
@@ -615,6 +690,13 @@ test("the unified Whisper picker prefers a local model, then a recommendation, a
   local.page.listeners("#asrModel").change[0]();
   assert.equal(local.sandbox.whisperModelReady(), true);
   assert.equal(local.page.element("#deleteAsrModelButton").hidden, false);
+  assertEngineLabels(local.page, /base 已下载/);
+  local.sandbox.fetch = async () => ({ ok: false, json: async () => ({ error: "检测异常" }) });
+  await local.sandbox.refreshAsrModels();
+  assertEngineLabels(local.page, /Whisper 检测失败/);
+  assert.equal(local.page.element("#downloadAsrButton").disabled, true);
+  await local.sandbox.refreshAsrModels([{ ...models[0], downloaded: true }]);
+  assertEngineLabels(local.page, /base 已下载/);
 });
 
 test("previous defaults do not displace installed models on launch or after settings arrive", async () => {
@@ -686,6 +768,7 @@ for (const [name, button, stop, status, endpoint, picker] of [
 ]) {
   test(name + " settings and log dock share one transfer, stop and resume the same payload", async () => {
     const responses = {
+      "/api/app-settings": { ok: true, settings: null },
       "/api/speaker-models": { models: { funasr: { ready: false, totalBytes: 67791553, missing: ["声纹提取"],
         runtimes: { auto: { ready: false, device: "cpu", totalBytes: 621848264 } } } } },
       "/api/local-llm/status": localStatus({ downloaded: false }),
@@ -778,6 +861,7 @@ for (const [name, button, stop, status, endpoint, picker] of [
 
 test("CUDA reports real bytes, pauses and stops independently of the open video, then retries from the dock", async () => {
   const { page, sandbox } = startPage({ responses: {
+    "/api/app-settings": { ok: true, settings: null },
     "/api/cuda-status": { hasNvidiaGpu: true, cudaInstalled: false, download: { bytes: 0, totalBytes: 4096 } }
   } });
   await settle();
@@ -844,6 +928,7 @@ test("CUDA reports real bytes, pauses and stops independently of the open video,
 
 test("CUDA recognizes a saved download after reopening and confirms before installing cached files", async () => {
   const { page, sandbox } = startPage({ responses: {
+    "/api/app-settings": { ok: true, settings: null },
     "/api/cuda-status": { hasNvidiaGpu: true, cudaInstalled: false, download: { bytes: 4096, totalBytes: 4096 } }
   } });
   await settle();
@@ -1718,6 +1803,7 @@ test("migrating a disk HF token does not delete a different browser credential",
 
 test("a ready pyannote model is independent of CUDA installation, selecting CPU updates the environment only", async () => {
   const { page } = startPage({ savedAsrSettings: { diarizationEngine: "pyannote" }, responses: {
+    "/api/app-settings": { ok: true, settings: null },
     "/api/speaker-models": { ok: true, models: { pyannote: {
       ready: true, bytes: 32551947, totalBytes: 32551947, missing: [],
       runtimes: {

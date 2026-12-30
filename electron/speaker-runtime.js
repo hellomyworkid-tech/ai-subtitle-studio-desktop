@@ -57,6 +57,41 @@ const wheels = {
   ]
 };
 
+// Official PyPI file names, byte counts, SHA-256 hashes and storage paths.
+// Pin the large distributions only on first setup of a Windows 3.12 venv.
+// Existing environments keep their compatible NumPy/Numba stack.
+const funAsrFiles = [
+  ["numpy-2.5.5-cp312-cp312-win_amd64.whl", 12580189,
+    "919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30",
+    "d1/71/b1ce51834c21020d189332979d38ba7350eb6cd7ca8c8ec424a663b0ca6f"],
+  ["scipy-1.18.1-cp312-cp312-win_amd64.whl", 36658278,
+    "5e4d44984abc0020154ea81b247adeddcc3ac5527b975ff798bd1ba0adc513c2",
+    "39/e7/979fd14e75008623df31ba70d6bb144700f68feadcea042021c06a05bf82"],
+  ["llvmlite-0.50.0-cp312-cp312-win_amd64.whl", 41865553,
+    "c20595cc3a76e3c85140fdafbf9246c732ddf8e0e646ba2f4e4881f87567300d",
+    "64/70/f395702c20b514363061055b5bdebe3513e544139e6d412a5c86e8ea0b30"],
+  ["scikit_learn-1.10.0-cp312-cp312-win_amd64.whl", 8599815,
+    "3b5d917bf6bb63e5734b090b9a6b24ff686d04a220888c8de9e0dcf4c9af956e",
+    "32/47/8d948270f42e8e6d64387e6c2317598429f0e290ad1d5fd937fdc6ad7eaa"],
+  ["transformers-5.27.1-py3-none-any.whl", 14024846,
+    "fa82934c056b7cbec8f5db14b2a9ed6ea80ca9e61594f35e434ce208ed5f3ca8",
+    "07/b3/ddfec4c96dec0665e71b5d3df9137959e934888d392fa491532b90e8ba12"],
+  ["jieba-0.42.1.tar.gz", 19214172,
+    "055ca12f62674fafed09427f176506079bc135638a14e23e25be909131928db2",
+    "c6/cb/18eeb235f833b726522d7ebed54f2278ce28ba9438e3135ab0278d9792a2"]
+];
+
+function funAsrPackagePlan(python, cacheDir) {
+  const site = path.join(path.dirname(python), "..", "Lib", "site-packages");
+  const installed = fs.readdirSync(site);
+  if (funAsrFiles.some(([name]) => installed.some(entry =>
+    entry.startsWith(name.split("-")[0] + "-") && entry.endsWith(".dist-info")))) return [];
+  return funAsrFiles.map(([name, bytes, sha256, prefix]) => ({
+    bytes, sha256, destPath: path.join(cacheDir, name), httpsOnly: true,
+    urls: ["https://files.pythonhosted.org/packages/" + prefix + "/" + name]
+  }));
+}
+
 function wheelPlan(flavor, cacheDir) {
   const channel = flavor === "funasr" ? "cpu" : flavor;
   return wheels[flavor].map(({ name, bytes, sha256 }) => {
@@ -107,5 +142,5 @@ async function fetchWheels(plan, transfer, signal) {
   return plan.map(file => file.destPath);
 }
 
-module.exports = { wheelPlan, wheelStatus, fetchWheels, hasPinnedRuntime };
+module.exports = { wheelPlan, wheelStatus, fetchWheels, hasPinnedRuntime, funAsrPackagePlan };
 

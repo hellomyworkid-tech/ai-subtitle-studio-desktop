@@ -42,8 +42,10 @@ test("faster-whisper (Windows) recommends nothing, as before", () => {
 test("the model label distinguishes a recommended download from an installed model", () => {
   const app = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
   const source = app.match(/function asrModelOptionLabel\(model\) \{[\s\S]*?\r?\n\}/)[0];
-  const label = require("node:vm").runInNewContext(`(${source})`);
+  const state = app.match(/function modelDiskState\(model\) \{[\s\S]*?\r?\n\}/)[0];
+  const label = require("node:vm").runInNewContext(`${state}\n(${source})`);
   const model = withBackend("mlx", () => listAsrModels().find(item => item.recommended));
   assert.equal(label(model), "large-v3（推荐） · 约 3 GB · 未下载");
+  assert.equal(label({ ...model, partialBytes: 1024 }), "large-v3（推荐） · 约 3 GB · 部分下载");
   assert.equal(label({ ...model, downloaded: true }), "large-v3（推荐） · 约 3 GB · 已下载");
 });

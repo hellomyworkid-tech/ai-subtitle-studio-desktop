@@ -46,8 +46,8 @@ test("Cohere GPU is independent of CUDA and older CPU settings are preserved", (
   assert.equal(server.sanitizeAppSettings({ asr: { cohereDevice: "cuda" } }).asr.cohereDevice, "auto");
 });
 
-test("getCrispAsrStatus reports runtime, pinned models, and 14 supported languages", () => {
-  const status = server.getCrispAsrStatus();
+test("getCrispAsrStatus reports runtime, pinned models, and 14 supported languages", async () => {
+  const status = await server.getCrispAsrStatus();
   assert.equal(status.runtime.version, crispAsr.CRISPASR_VERSION);
   assert.equal(status.runtime.installed, false);
   assert.equal(status.models.length, crispAsr.COHERE_GGUF_MODELS.length);
