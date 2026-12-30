@@ -10,6 +10,8 @@ const os = require("node:os");
 const path = require("node:path");
 const localLlm = require("./local-llm.js");
 const modelResources = require("./electron/model-resources");
+const cueQuality = require("./electron/cue-quality");
+const whisperTiming = require("./electron/whisper-timing");
 const review = require("./electron/translation-review.js");
 const crispAsr = require("./crisp-asr.js");
 const cudaRuntime = require("./electron/cuda-runtime");
@@ -2452,13 +2454,14 @@ async function translateJob(req, res, payload, targetLanguage, llmConfig) {
       appendTaskLog(taskId, `Auto glossary extraction skipped: ${error.message}`);
     }
   }
-  let sourceSegments;
+  let sourceSegments, keepWordTimes = false;
   try {
     const preparedTranscript = await ensureSemanticTranscriptForTranslation(transcriptPath, job, llmConfig, taskId, {
       isCancelled: () => isTaskCancelled(taskId)
     });
     transcriptPath = preparedTranscript.transcriptPath;
     sourceSegments = preparedTranscript.segments;
+    keepWordTimes = preparedTranscript.sidecar?.xxlWordTiming === true;
   } catch (error) {
     return sendJson(res, 502, {
       error: error.message || "Failed to prepare subtitle sentences before translation.",
@@ -2479,8 +2482,9 @@ async function translateJob(req, res, payload, targetLanguage, llmConfig) {
   const translatedVttPath = path.join(translationDir, `${baseName}.vtt`);
   const bilingualVttPath = path.join(translationDir, `${baseName}.bilingual.vtt`);
   const jsonPath = path.join(translationDir, `${baseName}.json`);
-  const progressPath = path.join(translationDir, `${baseName}.translation-progress.json`);
-  const memoryPath = job ? getTranslationMemoryPath(job.id) : "";
+  const fresh = payload.ignoreTranslationMemory === true;
+  const progressPath = path.join(translationDir, `${baseName}${fresh ? ".fresh" : ""}.translation-progress.json`);
+  const memoryPath = job && !fresh ? getTranslationMemoryPath(job.id) : "";
 
   for (const filePath of [
     translatedSrtPath,
@@ -2498,11 +2502,13 @@ async function translateJob(req, res, payload, targetLanguage, llmConfig) {
     }
   }
 
-  // restart = full redo: drop saved progress and translation memory so we
-  // don't resume or prefill from them.
-  if (payload.restart) {
+  // Fresh comparisons have a separate checkpoint and never read or replace the job memory.
+  if (fresh && payload.resumeFresh !== true) {
     deleteFileIfExists(progressPath);
-    if (memoryPath) {
+    appendTaskLog(taskId, "本次忽略翻译记忆和旧进度，保留已有翻译记忆。");
+  } else if (!fresh && payload.restart) {
+    deleteFileIfExists(progressPath);
+    if (memoryPath && payload.ignoreTranslationMemory == null) {
       deleteFileIfExists(memoryPath);
     }
   }
@@ -2524,7 +2530,7 @@ async function translateJob(req, res, payload, targetLanguage, llmConfig) {
       partialCount: countTranslatedSegments(partial)
     });
   }
-  translatedSegments = finalizeTranslatedSubtitleSegments(translatedSegments, { keepCues: Boolean(job?.importedSubtitle) })
+  translatedSegments = finalizeTranslatedSubtitleSegments(translatedSegments, { keepCues: Boolean(job?.importedSubtitle) || keepWordTimes })
     .map((segment, index) => ({ ...segment, id: index + 1 }));
 
   // Deliverable files get display timing; the JSON keeps the recognized
@@ -2594,7 +2600,7 @@ async function handleCorrectTranscript(req, res) {
   const mode = isLocalTranslationModel(llmConfig) ? "off" : requestedMode;
   const taskId = getTaskId(req);
   if (mode !== requestedMode) {
-    appendTaskLog(taskId, "本地翻译模型只负责翻译：跳过 AI 校正和断句修复，识别原文保持不变。");
+    appendTaskLog(taskId, "本次使用离线整理，保留识别稿的校正与词时间，不调用云端校正。");
   }
   let transcriptPath = null;
   let job = null;
@@ -2698,7 +2704,7 @@ async function handleCorrectTranscript(req, res) {
     // Same deterministic readability split as the translation flow,
     // limited to sentence mode (llmConfig.readabilitySplit === false opts out).
     if (loadedTranscript.sidecar?.sentenceMode === true && llmConfig?.readabilitySplit !== false) {
-      correctedSegments = splitSegmentsForReadability(correctedSegments, { taskId });
+      correctedSegments = splitSegmentsForReadability(correctedSegments, { taskId, useWordTimes: loadedTranscript.sidecar.xxlWordTiming === true });
     }
     setTaskProgress(
       taskId,
@@ -2714,7 +2720,7 @@ async function handleCorrectTranscript(req, res) {
     // Same readability split as the success branch, so a partial/failed run
     // still writes cues that respect the sentence-mode length limits.
     if (loadedTranscript.sidecar?.sentenceMode === true && llmConfig?.readabilitySplit !== false) {
-      correctedSegments = splitSegmentsForReadability(correctedSegments, { taskId });
+      correctedSegments = splitSegmentsForReadability(correctedSegments, { taskId, useWordTimes: loadedTranscript.sidecar.xxlWordTiming === true });
     }
     appendTaskLog(taskId, `AI correction paused with saved progress: ${correctedCount}/${sentenceSegments.length} corrected, ${pendingCount} pending. ${warning}`);
   }
@@ -2871,7 +2877,7 @@ async function ensureSemanticTranscriptForTranslation(transcriptPath, job = null
   // long to read; split them at punctuation-safe boundaries. Deterministic
   // (no LLM), text-conserving, opt out with llmConfig.readabilitySplit === false.
   if (sentenceMode && llmConfig?.readabilitySplit !== false) {
-    preparedSegments = splitSegmentsForReadability(preparedSegments, { taskId });
+    preparedSegments = splitSegmentsForReadability(preparedSegments, { taskId, useWordTimes: loadedTranscript.sidecar.xxlWordTiming === true });
   }
 
   const artifacts = getSemanticTranscriptArtifacts(transcriptPath);
@@ -3002,6 +3008,7 @@ function writeCorrectedTranscriptSidecar(sidecarPath, sourceSidecar, correctedSe
         correctionTrusted: Boolean(segment.correctionTrusted),
         wordStart: segment.wordStart != null && Number.isFinite(Number(segment.wordStart)) ? Number(segment.wordStart) : null,
         wordEnd: segment.wordEnd != null && Number.isFinite(Number(segment.wordEnd)) ? Number(segment.wordEnd) : null,
+        ...(segment.sourceReview ? { sourceReview: String(segment.sourceReview).slice(0,100) } : {}),
         ...(segment?.music === true ? { music: true } : {}),
         ...(segment.speaker != null && Number.isInteger(Number(segment.speaker)) ? { speaker: Number(segment.speaker) } : {}),
         ...(Array.isArray(segment.words) && segment.words.length > 0
@@ -3018,6 +3025,7 @@ function writeCorrectedTranscriptSidecar(sidecarPath, sourceSidecar, correctedSe
   const payload = {
     schema: "ai-subtitle-studio.transcript.v1",
     ...(sourceSidecar?.engine ? { engine: String(sourceSidecar.engine) } : {}),
+    ...(sourceSidecar?.xxlWordTiming ? { xxlWordTiming: true } : {}),
     language: String(sourceSidecar?.language || ""),
     languageProbability: sourceSidecar?.languageProbability || 0,
     duration: sourceSidecar?.duration || (segments.at(-1)?.end || 0),
@@ -3078,6 +3086,7 @@ function writeSemanticTranscriptSidecar(sidecarPath, sourceSidecar, semanticSegm
         ...(translationSourceText ? { translationSourceText } : {}),
         wordStart: segment.wordStart != null && Number.isFinite(Number(segment.wordStart)) ? Number(segment.wordStart) : null,
         wordEnd: segment.wordEnd != null && Number.isFinite(Number(segment.wordEnd)) ? Number(segment.wordEnd) : null,
+        ...(segment.sourceReview ? { sourceReview: String(segment.sourceReview).slice(0,100) } : {}),
         ...(segment?.music === true ? { music: true } : {}),
         ...(segment.speaker != null && Number.isInteger(Number(segment.speaker)) ? { speaker: Number(segment.speaker) } : {}),
         ...(Array.isArray(segment.words) && segment.words.length > 0
@@ -3093,6 +3102,7 @@ function writeSemanticTranscriptSidecar(sidecarPath, sourceSidecar, semanticSegm
   const payload = {
     schema: "ai-subtitle-studio.transcript.v1",
     ...(sourceSidecar?.engine ? { engine: String(sourceSidecar.engine) } : {}),
+    ...(sourceSidecar?.xxlWordTiming ? { xxlWordTiming: true } : {}),
     language: String(sourceSidecar?.language || ""),
     languageProbability: sourceSidecar?.languageProbability || 0,
     duration: sourceSidecar?.duration || (segments.at(-1)?.end || 0),
@@ -3295,6 +3305,8 @@ function sanitizeModelSettings(settings = {}) {
     ...active,
     providerProfiles,
     targetLanguage: String(settings.targetLanguage || "zh-CN").trim(),
+    ...(settings.correctionProvider && settings.correctionProvider !== "local" && modelProviders.has(settings.correctionProvider)
+      ? { correctionProvider: settings.correctionProvider } : {}),
     correctionMode: ["off", "conservative", "standard"].includes(settings.correctionMode)
       ? settings.correctionMode
       : "standard",
@@ -4662,7 +4674,7 @@ function buildXxlAsrArgs(xxl, asrConfig, audioPath, outputDir, gpuInfo) {
     "--model_dir", xxl.modelDir,
     audioPath,
     "-d", asrConfig.device === "cuda" ? "cuda" : "cpu",
-    "--output_format", "srt",
+    "--output_format", "srt", "json",
     "-o", outputDir
   ];
   const { computeType } = resolveXxlComputeType(asrConfig, gpuInfo);
@@ -4819,7 +4831,20 @@ function cleanXxlCueText(text) {
 
 async function runFasterWhisperXxlAsr({ job, asrConfig, xxl, transcriptPath, transcriptJsonPath, taskId, gpuInfo }) {
   const audioPath = job.audioPath;
-  const args = buildXxlAsrArgs(xxl, asrConfig, audioPath, transcriptDir, gpuInfo);
+  const outputDir = fs.mkdtempSync(path.join(transcriptDir, ".xxl-"));
+  try {
+    return await decodeXxlFiles({ job, asrConfig, xxl, transcriptPath, transcriptJsonPath, taskId, gpuInfo, audioPath, outputDir });
+  } finally {
+    // Both outputs are transient. Never unlink a sibling of the user's transcript.
+    for (const ext of [".srt", ".json"]) {
+      try { fs.unlinkSync(path.join(outputDir,path.parse(audioPath).name+ext)); } catch {}
+    }
+    try { fs.rmdirSync(outputDir); } catch {}
+  }
+}
+
+async function decodeXxlFiles({ job, asrConfig, xxl, transcriptPath, transcriptJsonPath, taskId, gpuInfo, audioPath, outputDir }) {
+  const args = buildXxlAsrArgs(xxl, asrConfig, audioPath, outputDir, gpuInfo);
   appendTaskLog(taskId, `ASR engine: faster-whisper-xxl (${xxl.exePath})`);
   appendTaskLog(
     taskId,
@@ -4830,13 +4855,8 @@ async function runFasterWhisperXxlAsr({ job, asrConfig, xxl, transcriptPath, tra
     appendTaskLog(taskId, `Blackwell 不支持 ${correctedFrom}，已改用 float16。`);
   }
 
-  const producedSrtPath = path.join(transcriptDir, `${path.parse(audioPath).name}.srt`);
-  // Drop a stale SRT from a previous run: xxlSrtReady() must only ever see
-  // output produced by THIS run, otherwise a crashed/killed run could be
-  // "accepted" on the strength of an old file.
-  try {
-    fs.unlinkSync(producedSrtPath);
-  } catch {}
+  const producedSrtPath = path.join(outputDir, `${path.parse(audioPath).name}.srt`);
+  const producedJsonPath = path.join(outputDir, `${path.parse(audioPath).name}.json`);
   const xxlSrtReady = () => {
     try {
       return fs.statSync(producedSrtPath).size > 0;
@@ -4899,7 +4919,7 @@ async function runFasterWhisperXxlAsr({ job, asrConfig, xxl, transcriptPath, tra
       // tearing down its CUDA context — which often crashes on exit
       // (0xC0000409). Resolve now and kill the process before that teardown:
       // it skips the crash and saves the wait. The SRT is already flushed.
-      if (/Subtitles are written to|Operation finished in/i.test(text) && xxlSrtReady()) {
+      if (!settled && /Subtitles are written to|Operation finished in/i.test(text) && xxlSrtReady() && fs.existsSync(producedJsonPath)) {
         appendTaskLog(taskId, "faster-whisper-xxl finished writing subtitles; finalizing without waiting for shutdown.");
         killProcessTree(child);
         settle(resolve);
@@ -4958,7 +4978,47 @@ async function runFasterWhisperXxlAsr({ job, asrConfig, xxl, transcriptPath, tra
     .filter((segment) => segment.sourceText);
   // Fix sentence-splitter seams: move boundary-orphaned word pieces back to
   // their word (何時間でも何|日でも…), then absorb contiguous tiny shards.
-  const segments = mergeTinyXxlFragments(repairCrossSegmentWordSplits(parsed));
+  let segments = mergeTinyXxlFragments(repairCrossSegmentWordSplits(parsed));
+  let timed;
+  try {
+    const json = JSON.parse(fs.readFileSync(producedJsonPath, "utf8").replace(/^\uFEFF/u, ""));
+    timed = whisperTiming.parseTiming(json, audioDurationSeconds, cleanXxlCueText,
+      text => /^[\[【（(]/u.test(text) || isPurePunctuationCueText(text));
+    if (timed && segments.length && timed.segments.at(-1).end < parseSrtTime(segments.at(-1).end)/1000 - 2) timed = null;
+  } catch {
+    timed = null;
+  }
+  if (timed) {
+    const checks = whisperTiming.refineJapanese(timed, loadRuntimeProtectedTerms());
+    if (checks.length) {
+      let answers = [];
+      try {
+        const pythonPath = resolvePython();
+        const model = path.join(xxl.modelDir, "faster-whisper-" + xxl.modelId);
+        if (pythonPath && path.isAbsolute(model) && fs.existsSync(path.join(model, "model.bin"))) {
+          appendTaskLog(taskId, "Whisper 正在本机复听 " + checks.length + " 处可能切换语言的短句。");
+          const clips = checks.map(i=>[timed.segments[i].start,timed.segments[i].end]);
+          const cudaRuntimeDir = asrConfig.device === "cuda" ? getCudaRuntimeDir() : "";
+          const review = await runPython(pythonPath, [path.join(scriptsDir, "whisper_review.py"),
+            model, audioPath, JSON.stringify(clips), cudaRuntimeDir ? "cuda" : "cpu"],
+          { taskId, jobId:job.id, preserveTaskProgress:true, cudaRuntimeDir, timeoutMs:120000 });
+          answers = review.answers;
+          appendTaskLog(taskId, "Whisper 短句复听完成（" + review.device + "）。");
+        }
+      } catch (e) {
+        if (isTaskCancelled(taskId)) throw e;
+        appendTaskLog(taskId, "本地复听不可用，相关短句已标记待复核。");
+      }
+      whisperTiming.applyListening(timed, checks, answers);
+    }
+    const padded = whisperTiming.finish(timed,audioDurationSeconds);
+    segments = timed.segments.map(row=>({start:formatSrtTime(Math.round(row.start*1000)),
+      end:formatSrtTime(Math.round(row.end*1000)),sourceText:row.text}));
+    appendTaskLog(taskId, "Whisper 逐词分段 " + timed.words.length + " 个时间记录，" + segments.length +
+      " 条字幕，延长 " + padded + " 条短字幕，" + timed.segments.filter(s=>s.sourceReview).length + " 条待复核。");
+  } else {
+    appendTaskLog(taskId, "Whisper 没有完整的逐词时间，已采用兼容的 SRT 分段。");
+  }
   if (segments.length === 0) {
     throw new Error("faster-whisper-xxl produced no usable subtitles.");
   }
@@ -4976,6 +5036,7 @@ async function runFasterWhisperXxlAsr({ job, asrConfig, xxl, transcriptPath, tra
     schema: "ai-subtitle-studio.transcript.v1",
     engine: "faster-whisper-xxl",
     sentenceMode: true,
+    duration: audioDurationSeconds,
     language: asrConfig.language || "",
     segments: segments.map((segment, index) => ({
       id: index + 1,
@@ -4983,7 +5044,8 @@ async function runFasterWhisperXxlAsr({ job, asrConfig, xxl, transcriptPath, tra
       end: parseSrtTime(segment.end) / 1000,
       text: segment.sourceText
     })),
-    words: []
+    words: [],
+    ...(timed || {})
   };
   writeFileAtomic(transcriptJsonPath, JSON.stringify(sidecar));
   setTaskProgress(taskId, 100, `ASR: Recognition complete, ${segments.length} segments (faster-whisper-xxl sentence mode)`);
@@ -6239,6 +6301,7 @@ async function attachSpeakerDiarization({ job, asrConfig, transcriptJsonPath, ta
     }
     sidecar.speakerTurns = turns;
     const assigned = assignSpeakersToSidecarSegments(sidecar.segments, turns);
+    whisperTiming.checkReplies(sidecar, turns);
     writeFileAtomic(transcriptJsonPath, JSON.stringify(sidecar));
     const speakerCount = new Set(turns.map((turn) => turn.speaker)).size;
     appendTaskLog(
@@ -10346,6 +10409,7 @@ function sidecarSegmentsToSubtitleSegments(payload) {
         wordEnd: segment.wordEnd != null && Number.isFinite(Number(segment.wordEnd)) ? Number(segment.wordEnd) : null,
         ...(words.length > 0 ? { words } : {}),
         ...confidence,
+        ...(segment.sourceReview ? { sourceReview: String(segment.sourceReview).slice(0,100) } : {}),
         ...(segment?.music === true ? { music: true } : {}),
         ...(segment.speaker != null && Number.isInteger(Number(segment.speaker)) ? { speaker: Number(segment.speaker) } : {}),
         ...(Number.isFinite(Number(segment?.no_speechProb)) ? { no_speechProb: Number(segment.no_speechProb) } : {})
@@ -11660,7 +11724,7 @@ function tagSegmentsWithDominantSpeaker(segments, turns) {
 // character timestamps keep the time estimate.
 function isWhisperSentenceSidecar(sidecar) {
   const engine = String(sidecar?.engine || "");
-  return /^whisper-.+-sentence$/.test(engine) || engine === "cohere-crispasr";
+  return /^whisper-.+-sentence$/.test(engine) || engine === "cohere-crispasr" || sidecar?.xxlWordTiming === true;
 }
 
 // Word boundaries inside a cue as { offset, leftEndMs, rightStartMs, gapMs },
@@ -11861,6 +11925,12 @@ function splitSegmentsAtSpeakerTurns(segments, sidecar = null, options = {}) {
     const wordBoundaries = isWhisperSentenceSidecar(sidecar)
       ? collectCueWordBoundaries(sidecar.words, startMs, endMs, chars)
       : null;
+    if (sidecar?.xxlWordTiming && !wordBoundaries) {
+      // The source may have been corrected since decoding. Guessing by
+      // character ratio here would sever words or move a reply backwards.
+      result.push(segment);
+      continue;
+    }
     // Map each turn boundary onto a character offset, then keep a cut only
     // when both neighbouring parts stay readable.
     const cuts = [];
@@ -12359,14 +12429,20 @@ function splitSegmentsForReadability(segments, options = {}) {
     const srtTimeFormat = typeof segment.start === "string";
     const formatTime = (ms) => (srtTimeFormat ? formatSrtTime(ms) : ms / 1000);
     const totalLength = parts.reduce((sum, part) => sum + part.length, 0);
+    const timed = options.useWordTimes && whisperTiming.timedParts(segment,parts);
+    if (options.useWordTimes && segment.words?.length && !timed && text.length <= 48) {
+      result.push(segment);
+      continue;
+    }
     let cursor = startMs;
     let consumed = 0;
     let monotonic = true;
     const partSegments = parts.map((part, partIndex) => {
       consumed += part.length;
+      if (timed && partIndex) cursor=timed[partIndex].startMs;
       const next = partIndex === parts.length - 1
         ? endMs
-        : startMs + ((endMs - startMs) * consumed) / totalLength;
+        : timed ? timed[partIndex].endMs : startMs + ((endMs - startMs) * consumed) / totalLength;
       if (!(next > cursor)) {
         monotonic = false;
       }
@@ -12383,6 +12459,10 @@ function splitSegmentsForReadability(segments, options = {}) {
       delete partSegment.wordEnd;
       if (partSegment.timingSource === "word") {
         delete partSegment.timingSource;
+      }
+      if (timed) {
+        const {startMs:from,endMs:to,...metadata}=timed[partIndex];
+        Object.assign(partSegment,metadata,getSegmentWordConfidence(metadata.words),{timingSource:"word"});
       }
       cursor = next;
       return partSegment;
@@ -17421,6 +17501,7 @@ function normalizeEditedSegments(segments) {
       end: String(segment.end || "").trim(),
       sourceText: String(segment.sourceText || "").trim(),
       translatedText: String(segment.translatedText || "").trim(),
+      ...(segment.sourceReview ? { sourceReview: String(segment.sourceReview).slice(0,100) } : {}),
       ...(segment.translationReview ? { translationReview: String(segment.translationReview).trim().slice(0, 80) } : {}),
       // Metadata markers must survive a save round-trip: music/lowConfidence
       // drive ASS styling, speaker drives merge constraints and colors.
@@ -18520,9 +18601,7 @@ function hasSuspiciousCorrectionPunctuationDrift(source, corrected) {
 
 // Per-job translation memory: hidden dotfile next to the translation outputs.
 // It is a prefill accelerator only — translation-progress.json resume logic is
-// untouched. Complete sentences are read+written; continuation fragments
-// (source not ending in sentence-final punctuation) are write-only, because a
-// fragment's translation depends on context that may differ between runs.
+// untouched. Local continuations are reusable only inside an identical batch.
 function getTranslationMemoryPath(jobId) {
   const safeId = String(jobId || "").replace(/[^a-zA-Z0-9_-]/g, "");
   return safeId ? path.join(translationDir, `.${safeId}.translation-memory.json`) : "";
@@ -18561,7 +18640,7 @@ function saveTranslationMemory(memoryPath, memory) {
   writeFileAtomic(memoryPath, JSON.stringify({ entries: memory.entries }, null, 2));
 }
 
-function lookupTranslationMemory(memory, segment, targetLanguage) {
+function lookupTranslationMemory(memory, segment, targetLanguage, context = "") {
   if (!memory) {
     return "";
   }
@@ -18570,14 +18649,15 @@ function lookupTranslationMemory(memory, segment, targetLanguage) {
     return "";
   }
   const entry = memory.entries[hashTranslationMemoryKey(key)];
-  if (!entry || entry.continuation || String(entry.targetLanguage || "") !== String(targetLanguage || "")) {
+  if (!entry || (context ? entry.context !== context : entry.continuation) ||
+      String(entry.targetLanguage || "") !== String(targetLanguage || "")) {
     return "";
   }
   const text = String(entry.translatedText || "").trim();
   return hasEmbeddedTranslationKey(text, key) ? "" : text;
 }
 
-function recordTranslationMemoryEntries(memory, segments, targetLanguage, model = "") {
+function recordTranslationMemoryEntries(memory, segments, targetLanguage, model = "", contexts = null) {
   if (!memory) {
     return 0;
   }
@@ -18591,6 +18671,7 @@ function recordTranslationMemoryEntries(memory, segments, targetLanguage, model 
     memory.entries[hashTranslationMemoryKey(sourceText)] = {
       translatedText,
       continuation: isContinuationSegmentText(sourceText),
+      ...(contexts?.has(segment.id) ? { context: contexts.get(segment.id) } : {}),
       targetLanguage: String(targetLanguage || ""),
       model: String(model || ""),
       updatedAt: new Date().toISOString()
@@ -18828,6 +18909,12 @@ function localTranslationIssue(row, language, config, rows) {
   if (issue) return issue;
   const previous = [];
   const index = config.localPositions.get(Number(row.id));
+  for (const adjacent of [rows[index - 1], rows[index + 1]]) {
+    if (!adjacent || Math.max(parseSrtTime(row.start) - parseSrtTime(adjacent.end),
+        parseSrtTime(adjacent.start) - parseSrtTime(row.end)) > 4500) continue;
+    const echo = cueQuality.echoIssue(row, adjacent);
+    if (echo) return echo;
+  }
   for (let i = index - 1; i >= 0 && previous.length < 2; i--) {
     const other = rows[i];
     if (other.translationFallback || other.translationReview || hasKnownSpeakerChange(other, row) ||
@@ -18861,9 +18948,9 @@ function localReviewConfig(config, row, rows, targetLanguage) {
   return retry;
 }
 
-// Review also covers old checkpoints and translation memory. Each suspect
-// cue gets at most one separate request, outside the structural JSON retry
-// loop. A failed review never discards a readable first translation.
+// Review also covers old checkpoints and translation memory. If the model
+// copies source text or lists alternatives even on review, remove the
+// surrounding dialogue once. Keep the first result if both attempts fail.
 async function reviewLocalTranslations(rows, targetLanguage, config, taskId, options, memory) {
   const flagged = [];
   for (const row of rows) {
@@ -18879,20 +18966,29 @@ async function reviewLocalTranslations(rows, targetLanguage, config, taskId, opt
     assertTranslationNotCancelled(options);
     setTaskProgress(taskId, 95 + Math.floor(4 * index / pending.length), "译文复核 " + (index + 1) + "/" + pending.length);
     appendTaskLog(taskId, "第 " + row.id + " 条" + row.translationReview + "，正在单独重译。");
-    try {
-      const [replacement] = await translateBatchWithLocalTranslator([row], targetLanguage,
-        localReviewConfig(config, row, rows, targetLanguage), rows, taskId);
+    const attempts = [localReviewConfig(config, row, rows, targetLanguage)];
+    if (["疑似残留原文", "疑似未翻译", "疑似漏译", "称谓有多个备选"].includes(row.translationReview) ||
+        /相邻|重复/u.test(row.translationReview)) {
+      attempts.push({ ...config, separateLocalCues: true, isolatedRetry: true });
+    }
+    for (const attempt of attempts) {
       assertTranslationNotCancelled(options);
-      if (!localTranslationIssue(replacement, targetLanguage, config, rows)) {
+      if (attempt.isolatedRetry) appendTaskLog(taskId, "第 " + row.id + " 条仍异常，去掉上下文再试一次。");
+      try {
+        const [replacement] = await translateBatchWithLocalTranslator([row], targetLanguage, attempt, rows, taskId);
+        assertTranslationNotCancelled(options);
+        if (localTranslationIssue(replacement, targetLanguage, config, rows)) continue;
         row.translatedText = replacement.translatedText;
         delete row.translationReview;
         repaired++;
+        break;
+      } catch (error) {
+        assertTranslationNotCancelled(options);
+        if (!isRecoverableTranslationError(error)) throw error;
+        if (error.code !== "model_response") break;
       }
-    } catch (error) {
-      assertTranslationNotCancelled(options);
-      if (!isRecoverableTranslationError(error)) throw error;
-      appendTaskLog(taskId, "第 " + row.id + " 条重译未通过，已标记待复核。");
     }
+    if (row.translationReview) appendTaskLog(taskId, "第 " + row.id + " 条重译未通过，已标记待复核。");
     if ((index + 1) % 10 === 0) writeProgressSegments(options.progressPath, rows);
   }
   const remaining = flagged.length - repaired;
@@ -18903,9 +18999,51 @@ async function reviewLocalTranslations(rows, targetLanguage, config, taskId, opt
       const key = hashTranslationMemoryKey(normalizeTranslationMemoryKey(getSegmentTranslationSourceText(row)));
       if (memory.entries[key]?.targetLanguage === targetLanguage) delete memory.entries[key];
     }
-    recordTranslationMemoryEntries(memory, rows, targetLanguage, config.model);
+    recordTranslationMemoryEntries(memory, rows, targetLanguage, config.model, config.localContexts);
     saveTranslationMemory(options.memoryPath, memory);
   }
+}
+
+// Plan on the original, continuous timeline. A source-only cache hit must not
+// turn ten adjacent lines into unrelated single-line requests. Reuse a whole
+// verified group, or translate it again. Keep genuine checkpoint progress.
+function planLocalTranslation(rows, config, memory, language, positions) {
+  const batches = [];
+  let hits = 0;
+  config.localContexts = new Map();
+  const runs = splitAdjacentCues(rows.filter(row => !row.musicSkipped), positions);
+  for (const run of runs) {
+    for (const batch of chunkLocalTranslatorBatches(run, config.batchSize)) {
+      const units = groupLocalTranslatorUnits(batch);
+      const context = hashTranslationMemoryKey(JSON.stringify([
+        "cue-v2", config.model, language, config.glossary || "", units,
+        batch.map(r => [r.id, getSegmentPrimaryTranslationText(r), r.speaker]),
+        localDialogueContext(batch, units, rows, config)
+      ]));
+      for (const row of batch) config.localContexts.set(row.id, context);
+      for (const unit of units) {
+        if (unit.some(i => !batch[i].translatedText)) {
+          for (const i of unit) batch[i].translatedText = "";
+        }
+      }
+      for (const pending of splitAdjacentCues(batch.filter(row => !row.translatedText), positions)) {
+        const cached = pending.map(row => {
+          const entry = memory?.entries?.[hashTranslationMemoryKey(getSegmentTranslationSourceText(row))];
+          // Legacy memory has no context. Only complete, non-continuation
+          // runs can be reused, and never across models.
+          if (entry?.model && entry.model !== config.model) return "";
+          return lookupTranslationMemory(memory, row, language, entry?.context ? context : "");
+        });
+        if (cached.every(Boolean)) {
+          pending.forEach((row,i) => { row.translatedText = cached[i]; });
+          hits += pending.length;
+        } else {
+          batches.push(pending);
+        }
+      }
+    }
+  }
+  return { batches, hits };
 }
 
 async function translateWithProvider(segments, targetLanguage, config, taskId = "", options = {}) {
@@ -18940,7 +19078,9 @@ async function translateWithProvider(segments, targetLanguage, config, taskId = 
     }
   }
   const memory = options.memoryPath ? loadTranslationMemory(options.memoryPath) || { entries: {} } : null;
-  if (memory) {
+  const plan = local && planLocalTranslation(translated, config, memory, targetLanguage, indexById);
+  if (plan?.hits) appendTaskLog(taskId, "按完整批次复用翻译记忆 " + plan.hits + " 条");
+  if (memory && !local) {
     let memoryHits = 0;
     for (const segment of translated) {
       if (String(segment.translatedText || "").trim()) {
@@ -18958,7 +19098,7 @@ async function translateWithProvider(segments, targetLanguage, config, taskId = 
   }
   const pending = translated.filter((segment) => !String(segment.translatedText || "").trim());
   const batches = local
-    ? splitAdjacentCues(pending, indexById).flatMap(run => chunkLocalTranslatorBatches(run, config.batchSize))
+    ? plan.batches
     : chunkTranslationBatches(pending, config.batchSize);
   if (pending.length === 0) {
     if (local) await reviewLocalTranslations(translated, targetLanguage, config, taskId, options, memory);
@@ -19058,6 +19198,11 @@ function assertTranslationNotCancelled(options = {}) {
 }
 
 async function translateBatchWithRetry(batch, targetLanguage, config, allSegments = batch, taskId = "", options = {}, depth = 0) {
+  // A lone missing id after partial recovery is already a retry. Request
+  // that one cue without context and allow an unlabelled single-line reply.
+  if (depth > 0 && batch.length === 1 && isLocalTranslationModel(config)) {
+    config = { ...config, isolatedRetry: true, separateLocalCues: true };
+  }
   try {
     assertTranslationNotCancelled(options);
     return await requestTranslationBatch(batch, targetLanguage, config, allSegments, taskId);
@@ -19092,6 +19237,10 @@ async function translateBatchWithRetry(batch, targetLanguage, config, allSegment
     }
     if (!isRecoverableTranslationError(error)) {
       throw error;
+    }
+    if (depth === 0 && !config.isolatedRetry && batch.length === 1 && isLocalTranslationModel(config) && error.code === "model_response") {
+      return translateBatchWithRetry(batch, targetLanguage, { ...config, isolatedRetry: true, separateLocalCues: true },
+        allSegments, taskId, options, depth + 1);
     }
     appendTaskLog(taskId, `Translation retry: ${error.message}`);
     if (batch.length <= 1) {
@@ -19405,9 +19554,12 @@ function hasKnownSpeakerChange(prev, next) {
 function isLocalTranslatorContinuation(text, next, speakerChange = false, gap = 0) {
   const head = String(text || "").trim();
   const tail = String(next || "").trim();
+  if (/^(?:はい|いいえ|いえ|なんで|どうぞ|なぜ|えっ?|いや|そうです)[！!？?。…]*$/u.test(tail) ||
+      (gap > 300 && /[ぞよねさ]$/u.test(head) && /[!?！？]$/u.test(tail))) return false;
   if (!head || !tail || /[。！？!?…」』）)\]】.、，,;；:：~〜♪]$/.test(head)) {
     return false;
   }
+  if (!speakerChange && cueQuality.japaneseContinuation(head, tail, gap)) return true;
   const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
   if (cjk.test(head.slice(-1)) && cjk.test(tail[0])) {
     const locale = /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(head + tail) ? "ja" : "zh";
@@ -19604,7 +19756,9 @@ function buildLocalTranslatorPrompt(object, targetLanguage, glossary = "", { inl
     "1. **结构锁定**：绝对保持原有的 JSON 数据结构、缩进和层级完全不变。",
     "2. **选择性翻译**：仅翻译面向用户展示的可见文本内容。",
     "3. **禁止修改**：**严禁**翻译或更改任何代码标签、键名 (Key)、变量占位符（如 {{var}}、${var}、%s、%d 等）或代码属性。",
-    `4. **分隔符**：值里的「${LOCAL_TRANSLATOR_SEPARATOR}」是字幕分条符，译文必须保留等量的分隔符，并放在对应的位置。`,
+    data.includes(LOCAL_TRANSLATOR_SEPARATOR)
+      ? `4. **分隔符**：同一个值里的「${LOCAL_TRANSLATOR_SEPARATOR}」连接同一句的不同字幕。先理解整句，再按原意保留相同数量的分隔符。不同键不得合并。`
+      : "4. 每个编号只翻译自身的文字。不要添加相邻对白、说话人标签或分隔符。",
     "",
     "# 数据输入",
     data
@@ -19615,6 +19769,7 @@ function buildLocalTranslatorPrompt(object, targetLanguage, glossary = "", { inl
 // Check both sides of the number: a single quoted number is ordinary speech.
 // Keep numeric lists from the source, even when the model changes quote style.
 function hasEmbeddedTranslationKey(value, source) {
+  if (cueQuality.damagedField(value, source) || cueQuality.unexpectedParts(value, [source])) return true;
   const marker = /["”」』]\s*(?:[,，]\s*)?["“「『]\s*([0-9０-９]+)\s*["”」』]\s*(?:[:：]\s*)?["“「『]/gu;
   const keys = text => Array.from(String(text || "").matchAll(marker), m => m[1].normalize("NFKC"));
   const embedded = keys(value);
@@ -19712,7 +19867,10 @@ function splitTranslationProportionally(text, sourceParts, targetLanguage = "zh-
     const first = units.find(piece => piece.index >= from);
     const minCut = first.index + first.segment.length;
     const maxCut = units.at(-remaining).index;
-    const canCut = candidate => candidate >= minCut && candidate <= maxCut;
+    const safe = candidate => !/^zh/i.test(targetLanguage) ||
+      !cueQuality.badChineseBreak(clean.slice(0,candidate),clean.slice(candidate));
+    const inRange = candidate => candidate >= minCut && candidate <= maxCut;
+    const canCut = candidate => inRange(candidate) && safe(candidate);
     let cut = -1;
     for (let delta = 0; delta <= window && cut < 0; delta += 1) {
       for (const candidate of [ideal + delta, ideal - delta]) {
@@ -19725,6 +19883,7 @@ function splitTranslationProportionally(text, sourceParts, targetLanguage = "zh-
     if (cut < 0) {
       let after = boundaries.filter(canCut);
       if (!after.length) after = units.map(piece => piece.index).filter(canCut);
+      if (!after.length && !safe(minCut)) return [];
       cut = after.length > 0
         ? after.reduce((best, boundary) => (Math.abs(boundary - ideal) < Math.abs(best - ideal) ? boundary : best))
         : minCut;
@@ -19739,11 +19898,19 @@ function splitTranslationProportionally(text, sourceParts, targetLanguage = "zh-
 // One unit's translated value back to one text per cue: the model's own
 // separators when they give one real part per cue, else a proportional cut.
 function splitLocalTranslatorUnit(value, sourceParts, targetLanguage) {
+  if (cueQuality.unexpectedParts(value, sourceParts)) return [];
   if (sourceParts.length === 1) {
     return [String(value || "").split(LOCAL_TRANSLATOR_SEPARATOR).map((part) => part.trim()).filter(Boolean).join(" ")];
   }
   const parts = String(value || "").split(LOCAL_TRANSLATOR_SEPARATOR).map((part) => part.trim());
   if (parts.length === sourceParts.length && parts.every((part) => /[\p{L}\p{N}]/u.test(part))) {
+    if (/^zh/i.test(targetLanguage) && parts.length===2 && !/[。？！!?]$/u.test(sourceParts[0]) &&
+        cueQuality.repeatedQuestion(parts[0],parts[1]) && /[\u3040-\u30ff]/u.test(sourceParts[1])) {
+      return splitTranslationProportionally(parts[0],sourceParts,targetLanguage);
+    }
+    if (/^zh/i.test(targetLanguage) && parts.some((part,i)=>i && cueQuality.badChineseBreak(parts[i-1],part))) {
+      return splitTranslationProportionally(parts.join(""),sourceParts,targetLanguage);
+    }
     return localTranslatorPartRepeats(parts, sourceParts)
       ? splitTranslationProportionally(parts[0], sourceParts, targetLanguage)
       : parts;
@@ -19788,6 +19955,7 @@ function localDialogueContext(batch, units, allSegments, config) {
     }
     return (step === 1 ? out : out.reverse()).join(" ");
   };
+  if (config.isolatedRetry) return "只翻译这一条字幕，禁止补写相邻台词。";
   const before = adjacent(batch[0], -1, 4);
   const after = adjacent(batch.at(-1), 1, 2);
   const labels = units.map(unit => speaker(batch[unit[0]]));
@@ -19836,6 +20004,10 @@ async function translateBatchWithLocalTranslator(batch, targetLanguage, config, 
   for (const unit of units) {
     const key = String(batch[unit[0]].id);
     let raw = parsed[key];
+    if (batch.length === 1 && !reference && (config.isolatedRetry || config.reviewReason) &&
+        raw == null && !Object.keys(parsed).length) {
+      raw = cueQuality.singleChineseReply(response.content, targetLanguage, object[key]) || undefined;
+    }
     // On a single paired retry some models return just the two lines
     // separated by |||, sometimes inside a speaker label. Do not guess
     // keys for JSON, multiline output or a regular translation batch.
@@ -19847,6 +20019,8 @@ async function translateBatchWithLocalTranslator(batch, targetLanguage, config, 
     // Clean siblings stay in the result and the existing retry handles the rest.
     if (raw == null) continue;
     if ((typeof raw !== "string" && typeof raw !== "number") || hasEmbeddedTranslationKey(raw, object[key]) ||
+        cueQuality.unexpectedParts(raw, reference ? [object[key].split(LOCAL_TRANSLATOR_SEPARATOR)[0], reference.reference]
+          : unit.map(i => getSegmentPrimaryTranslationText(batch[i]))) ||
         (/前文（仅供参考|后文（仅供参考|# (?:任务目标|数据输入|严格约束)|输入各项依次由以下人物/.test(raw) &&
           !object[key].includes(String(raw)))) {
       appendTaskLog(taskId, "本地翻译：第 " + key + " 条返回格式异常，已丢弃这段译文。");
@@ -19866,14 +20040,18 @@ async function translateBatchWithLocalTranslator(batch, targetLanguage, config, 
     }
     const sources = unit.map((index) => getSegmentPrimaryTranslationText(batch[index]));
     const parts = splitLocalTranslatorUnit(value, sources, targetLanguage);
-    if (unit.length > 1 && parts.length !== unit.length) {
+    if (parts.length !== unit.length) {
       retryWithoutGrouping = true;
       continue;
     }
     if (unit.length === 1 && /[\p{L}\p{N}]/u.test(sources[0]) && !/[\p{L}\p{N}]/u.test(parts[0])) {
       continue;
     }
-    unit.forEach((index, part) => items.push({ id: batch[index].id, translatedText: parts[part] }));
+    unit.forEach((index, part) => {
+      const question = /[?？]$|(?:です|ます|ません|しょう)か。?$/u.test(sources[part]);
+      const text = question && /^zh/i.test(targetLanguage) ? parts[part].replace(/([吗嗎么麼])[。.]?$/u, "$1？") : parts[part];
+      items.push({ id: batch[index].id, translatedText: /^zh/i.test(targetLanguage) ? cueQuality.polishChinese(text) : text });
+    });
   }
   try {
     return mergeTranslations(batch, items, targetLanguage);

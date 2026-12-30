@@ -288,8 +288,20 @@ test("a launch with the local provider and no model on disk asks for the downloa
   assert.equal(page.element("#downloadLocalLlmButton").textContent, "下载模型");
 });
 
-// The local model only translates, so its correction setting means nothing:
-// the select is greyed out (and keeps its value for the cloud providers).
+test("a separate correction profile is opt-in and never leaks into translation", async()=>{
+  const {page,sandbox}=startPage();
+  const run=s=>vm.runInContext(s,sandbox);
+  run('applyModelSettings({provider:"local", model:"hy-mt2-7b", correctionMode:"standard",providerProfiles:{gemini:{provider:"gemini",model:"demo",baseUrl:"https://example.invalid",apiKey:"only-correction"}}})');
+  assert.equal(run("correctionSettings(getModelSettings()).provider"),"local");
+  run('correctionProvider.value="gemini"; updateCorrectionFields()');
+  assert.equal(page.element("#asrCorrectionMode").disabled,false);
+  assert.equal(run("modelSettingsSnapshot().correctionProvider"),"gemini");
+  assert.equal(run("correctionSettings(getModelSettings()).apiKey"),"only-correction");
+  assert.ok(!run('JSON.stringify(getModelSettings()).includes("only-correction")'));
+  run('asrCorrectionMode.value="off"');
+  assert.equal(run("correctionSettings(getModelSettings()).provider"),"local");
+});
+
 test("the correction setting is greyed out with the local provider, usable otherwise", () => {
   const local = startPage({ savedSettings: OLD_OLLAMA_LOCAL });
   assert.equal(local.page.element("#asrCorrectionMode").disabled, true);
@@ -1467,6 +1479,8 @@ test("retranslation offers explicit correction only when available and preserves
     const pending=page.listeners("#retranslateButton").click[0]();
     await settle();
     const available=provider!=="local" && mode!=="off";
+    assert.equal(page.element("#confirmFreshRow").classList.contains("hidden"), false);
+    assert.equal(page.element("#confirmFreshTranslation").checked, true);
     assert.equal(page.element("#appConfirmAlternate").classList.contains("hidden"),!available);
     assert.match(page.element("#appConfirmPrimary").textContent,/仅重译/);
     if(available)assert.match(page.element("#appConfirmDetail").textContent,/手动/);
@@ -1477,8 +1491,56 @@ test("retranslation offers explicit correction only when available and preserves
     const recorrect=action==="recorrect";
     assert.deepEqual(calls.map(c=>c[0]),recorrect?["/api/correct-transcript","/api/translate"]:["/api/translate"]);
     assert.ok(calls.every(c=>c[1].restart===true));
+    assert.equal(calls.at(-1)[1].ignoreTranslationMemory, true);
     assert.equal(calls.at(-1)[1].file,recorrect?"new.corrected.srt":"manual.corrected.srt");
   }
+});
+
+test("only the explicitly selected correction request receives its cloud profile",async()=>{
+  const {sandbox,page}=startPage();
+  const run=x=>vm.runInContext(x,sandbox);
+  run('currentStage="transcribed";currentTranscriptFile="orig.srt";currentJobId="job";' +
+    'getModelSettings=()=>({provider:"local",model:"hy-mt2-7b",correctionMode:"standard"});' +
+    'correctionProvider.value="gemini";inactiveModelProfiles.set("gemini",{model:"demo",baseUrl:"https://example.invalid",apiKey:"correction-only"});' +
+    'getModelConfigProblem=()=>"";loadSubtitles=async()=>true;renderSubtitles=()=>{};loadRecentJobs=()=>{}');
+  const calls=[];
+  sandbox.fetch=async(url,init)=>{
+    if(url==="/api/correct-transcript"||url==="/api/translate")calls.push([url,JSON.parse(init.body)]);
+    return {ok:true,json:async()=>({correctedTranscriptFile:"new.corrected.srt",segments:[],count:0})};
+  };
+  const pending=run("translateSubtitles()");
+  await settle();
+  assert.match(page.element("#appConfirmMessage").textContent,/gemini.*demo/);
+  assert.equal(calls.length,0);
+  page.listeners("#appConfirmPrimary").click.at(-1)();
+  await pending;
+  assert.deepEqual(calls.map(c=>c[1].llmConfig.provider),["gemini","local"]);
+  assert.equal(calls[0][1].llmConfig.apiKey,"correction-only");
+  assert.equal(calls[1][1].file,"new.corrected.srt");
+  assert.ok(!JSON.stringify(calls[1]).includes("correction-only"));
+});
+
+test("fresh translation is opt-in for a new transcript and scoped to the next confirmed task", async () => {
+  const { page, sandbox } = startPage();
+  const run = code => vm.runInContext(code, sandbox);
+  run(`currentTranscriptFile="sample.srt"; currentJobId="sample"; currentStage="transcribed";
+    getModelSettings=()=>({provider:"local",model:"hy-mt2-7b",correctionMode:"off"});
+    getModelConfigProblem=()=>"";
+    loadSubtitles=async()=>true; renderSubtitles=()=>{}; loadRecentJobs=()=>{}`);
+  const requests = [];
+  sandbox.fetch=async(url,init)=>{
+    if(url==="/api/translate") requests.push(JSON.parse(init.body));
+    return {ok:true,json:async()=>({segments:[],count:0})};
+  };
+  page.element("#ignoreTranslationMemory").checked = true;
+  const pending = run("translateSubtitles({skipCorrection:true})");
+  await settle();
+  assert.equal(page.element("#confirmFreshTranslation").checked, true);
+  page.listeners("#appConfirmPrimary").click.at(-1)();
+  await pending;
+  assert.equal(requests[0].ignoreTranslationMemory, true);
+  assert.equal(requests[0].resumeFresh, false);
+  assert.equal(page.element("#ignoreTranslationMemory").checked, false);
 });
 
 test("WMV files with empty or generic MIME types can be selected or dropped", () => {

@@ -64,6 +64,7 @@
       "scripts/download_whisper_model.py",
       "scripts/mlx_whisper_backend.py",
       "scripts/transcribe.py",
+      "scripts/whisper_review.py",
       "scripts/transcribe_funasr.py",
       "package.json"
     ],

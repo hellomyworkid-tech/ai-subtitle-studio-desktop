@@ -275,7 +275,7 @@ test("translation keeps an imported subtitle's cues: no readability reflow into 
     ["00:00:01,000", "00:00:05,000", "请等一下！这是怎么回事？"]
   ]);
   const source = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "server.js"), "utf8");
-  assert.match(source, /finalizeTranslatedSubtitleSegments\(translatedSegments, \{ keepCues: Boolean\(job\?\.importedSubtitle\) \}\)/);
+  assert.match(source, /finalizeTranslatedSubtitleSegments\(translatedSegments, \{ keepCues: Boolean\(job\?\.importedSubtitle\) \|\| keepWordTimes \}\)/);
 });
 
 // Browser mode (npm run dev) has no local file paths: the page uploads the

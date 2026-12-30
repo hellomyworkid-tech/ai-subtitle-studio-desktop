@@ -79,7 +79,8 @@ test("the prompt is Hy-MT2's structured-data template plus only the glossary ter
   assert.match(prompt, /^参考下面的翻译：\n星空研究所 翻译成 星空研究所\nP&G 翻译成 宝洁\n/);
   assert.doesNotMatch(prompt, /北風社/);
   assert.match(prompt, /将下方 \{"66":"今回の協力は、星空研究所、P&G"\} 中的 JSON 格式数据翻译为 中文。/);
-  assert.match(prompt, /「\|\|\|」是字幕分条符/);
+  assert.doesNotMatch(prompt, /\|\|\|/);
+  assert.match(server.buildLocalTranslatorPrompt({ 1: "a ||| b" }, "zh-CN"), /保留相同数量的分隔符/);
   assert.match(server.buildLocalTranslatorPrompt({ 1: "x" }, "en", "", { inlineData: false }), /将下方的 JSON 格式数据翻译为 英语。/);
 });
 
@@ -315,6 +316,50 @@ test("review retries only bad translations, retains unresolved flags on save and
   assert.equal(resumed[2].translationReview,result[2].translationReview);
 });
 
+test("source echoes get a bounded context-free retry even after malformed review JSON", async t => {
+  const rows = [
+    cue(1, "00:00:01,000", "00:00:02,000", "ごめんね。"),
+    cue(2, "00:00:02,000", "00:00:03,000", "大丈夫か。"),
+    cue(3, "00:00:03,000", "00:00:04,000", "おいおい、")
+  ];
+  const { fake, requests, baseUrl } = await startFakeModel((prompt,n) => [
+    JSON.stringify({1:"对不起。",2:"大丈夫か。",3:"おいおい、"}),
+    "{}", "没事吧？", JSON.stringify({3:"おいおい、"}), JSON.stringify({3:"おいおい、"})
+  ][n-1]);
+  t.after(() => fake.close());
+  const result = await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl),"",{});
+  const prompts = requests.map(r => r.payload.messages[0].content);
+  assert.equal(prompts.length,5);
+  assert.match(prompts[1],/ごめんね/);
+  assert.doesNotMatch(prompts[2],/ごめんね|おいおい|对不起/);
+  assert.equal(result[1].translatedText,"没事吧？");
+  assert.deepEqual(result.filter(r => r.translationReview).map(r => r.id),[3]);
+});
+
+test("plain single-cue review accepts a translation but not labels, other numbers or several replies", () => {
+  const {singleChineseReply} = require("../electron/cue-quality.js");
+  assert.equal(singleChineseReply("喂喂，","zh-CN"),"喂喂，");
+  assert.equal(singleChineseReply("“你没事吧？”","zh-CN","大丈夫？"),"你没事吧？");
+  assert.equal(singleChineseReply("“你没事吧？”","zh-CN","「大丈夫？」"),"“你没事吧？”");
+  assert.equal(singleChineseReply("喂喂，","ja"),"");
+  for (const bad of ['14":"台词', '译文：你好', '你好” “请进', '你好\n请进', '你好|||请进', '说话人2「你好」', '你好です', '{"12":"你好"}']) {
+    assert.equal(singleChineseReply(bad,"zh-CN"),"");
+  }
+});
+
+test("a review cannot borrow a whole neighbouring clause by adding a pronoun", async t => {
+  const rows = [cue(20,"00:00:01,000","00:00:02,000","何時間でも、"),
+    cue(21,"00:00:02,000","00:00:03,000","何日でもやってやるぞ")];
+  const {fake,requests,baseUrl}=await startFakeModel((prompt,n)=>[
+    JSON.stringify({20:"几个小时都行。",21:"何日でもやってやるぞ"}),
+    "我几个小时都行，随时都可以做。", "多少天我都奉陪。"
+  ][n-1]);
+  t.after(()=>fake.close());
+  const result = await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl));
+  assert.equal(requests.length,3);
+  assert.equal(result[1].translatedText,"多少天我都奉陪。");
+});
+
 test("context review checks added first-person subjects and respects explicit subjects and speaker changes", async t => {
   const rows = [
     {...cue(1,"00:00:00,000","00:00:01,000","旅行したいんでしょ？"),speaker:1},
@@ -397,7 +442,7 @@ test("correction with a local translation model keeps the transcript and says wh
   assert.equal(result.mode, "off");
   assert.deepEqual(result.segments.map((segment) => segment.sourceText), ["星見の、案内だ。", "有線?"]);
   const log = fs.readFileSync(path.join(APP_DATA_DIR, "logs", "task-local-correct.log"), "utf8");
-  assert.match(log, /本地翻译模型只负责翻译：跳过 AI 校正和断句修复/);
+  assert.match(log, /本次使用离线整理.*不调用云端校正/);
 });
 
 // llama-server answers "Compute error." when the GPU runs out of memory (seen
@@ -523,4 +568,86 @@ test("a punctuation-only answer on a separate retry cannot replace spoken text",
   const pair = await server.translateWithProvider(SAMPLE_CUES.slice(0, 2), "zh-CN", localConfig("http://example.invalid/v1"));
   assert.deepEqual(calls, [["13"], ["13", "14"], ["14"]]);
   assert.deepEqual(pair.map(row => row.translatedText), ["每天挨骂，", SAMPLE_CUES[1].sourceText]);
+});
+
+test("a local batch stays intact across partial memory, then reuses a complete matching context", async t => {
+  const rows = ["The bus.", "Only", "one", "more", "stop.", "Wait", "there."].map((text,i) =>
+    cue(i+1, "00:00:0"+i+",000", "00:00:0"+i+",500", text));
+  const memoryPath = path.join(APP_DATA_DIR, "stable-context.json");
+  const memory = { entries: {} };
+  server.recordTranslationMemoryEntries(memory, [rows[0],rows[4]].map(row => ({...row, translatedText:"old"})), "zh-CN");
+  server.saveTranslationMemory(memoryPath, memory);
+  const {fake, requests, baseUrl} = await startFakeModel(prompt => {
+    const obj = JSON.parse(prompt.split("# 数据输入\n").at(-1));
+    return JSON.stringify(Object.fromEntries(Object.entries(obj).map(([key,value]) =>
+      [key, value.split("|||").map((_,j) => "新译"+key+j).join(" ||| ")])));
+  });
+  t.after(() => fake.close());
+  const run = data => server.translateWithProvider(data, "zh-CN", localConfig(baseUrl), "", {memoryPath});
+  const first = await run(rows);
+  assert.equal(requests.length,1);
+  assert.ok(first.every(row=>row.translatedText.startsWith("新译")));
+  assert.equal((await run(rows))[1].translatedText,first[1].translatedText);
+  assert.equal(requests.length,1);
+  await run(rows.map((r,i)=> i===4 ? {...r,sourceText:"A different stop."} : r));
+  assert.equal(requests.length,2);
+});
+
+test("excess separators and truncated JSON keys never survive partial response recovery", async t => {
+  const rows = ["First.", "Second.", "Third.", "Fourth."].map((text,i) =>
+    cue(i+1,"00:00:0"+i+",000","00:00:0"+i+",900",text));
+  const {fake,requests,baseUrl} = await startFakeModel((prompt,n) => n===1
+    ? JSON.stringify({1:"甲|||乙",3:'丙 4":"丁',4:"丁"})
+    : JSON.stringify({1:"甲",2:"乙",3:"丙"}));
+  t.after(()=>fake.close());
+  const result = await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl));
+  assert.deepEqual(result.map(s=>s.translatedText),["甲","乙","丙","丁"]);
+  assert.deepEqual(requests.map(r=>Object.keys(JSON.parse(r.payload.messages[0].content.split("# 数据输入\n").at(-1)))),
+    [["1","2","3","4"],["1","2","3"]]);
+});
+
+test("a Japanese dependent clause and long predicate translate together on separate original time codes", async t => {
+  const rows = [
+    {...cue(4,"00:00:02,000","00:00:04,000","みんなで協力するのが"),speaker:2},
+    {...cue(5,"00:00:04,000","00:00:06,000","当然だと思いませんか。"),speaker:2}
+  ];
+  assert.deepEqual(server.groupLocalTranslatorUnits(rows), [[0,1]]);
+  assert.deepEqual(server.groupLocalTranslatorUnits([rows[0],{...rows[1],speaker:3}]), [[0],[1]]);
+  const {fake,baseUrl} = await startFakeModel(()=>JSON.stringify({4:"大家互相合作， ||| 难道不是理所当然的吗？"}));
+  t.after(()=>fake.close());
+  const result=await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl));
+  assert.deepEqual(result.map(s=>s.translatedText),["大家互相合作，","难道不是理所当然的吗？"]);
+  assert.deepEqual(result.map(s=>[s.start,s.end]),rows.map(s=>[s.start,s.end]));
+});
+
+test("recursive completion accepts an unnumbered single Chinese answer and keeps the good siblings", async t => {
+  const rows=[cue(96,"00:00:11,000","00:00:12,000","待って。"),cue(97,"00:00:12,000","00:00:13,000","無理です。")];
+  const {fake,requests,baseUrl}=await startFakeModel((_,n)=>n===1?'{"96":"等等。","97」「不可能。」}':"不可能。");
+  t.after(()=>fake.close());
+  const result=await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl));
+  assert.deepEqual(result.map(s=>s.translatedText),["等等。","不可能。"]);
+  assert.equal(requests.length,2);
+  assert.match(requests[1].payload.messages[0].content,/只翻译这一条/);
+  assert.ok(!result[1].translationFallback);
+});
+
+test("Chinese subtitles protect compounds even when the model itself breaks a word",()=>{
+  const sources=["先生はご存知ないでしょうが、3年ほど前まで弊所に席を置いて","いた弁護士です。"];
+  for (const sep of [""," ||| "]) {
+    const parts=server.splitLocalTranslatorUnit("您可能不知道，他三年前还在这家律"+sep+"所工作。",sources,"zh-CN");
+    assert.equal(parts.join(""),"您可能不知道，他三年前还在这家律所工作。");
+    assert.ok(parts.some(p=>p.includes("律所")));
+  }
+});
+
+test("neighbor review retries a borrowed line and keeps actual repeated dialogue", async t => {
+  const rows=["Is that all?","Yes, yes.","See you.","See you."].map((text,i)=>
+    cue(i+1,"00:00:0"+i+",000","00:00:0"+i+",800",text));
+  const {fake,requests,baseUrl}=await startFakeModel((prompt,n)=>JSON.stringify(n===1?
+    {1:"就这些吗？",2:"好的好的，就这些吗？",3:"明天还是同一时间见。",4:"明天还是同一时间见。"}:{2:"好的。"}));
+  t.after(()=>fake.close());
+  const result=await server.translateWithProvider(rows,"zh-CN",localConfig(baseUrl));
+  assert.equal(requests.length,2);
+  assert.equal(result[1].translatedText,"好的。");
+  assert.equal(result[2].translatedText,result[3].translatedText);
 });

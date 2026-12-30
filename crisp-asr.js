@@ -17,6 +17,7 @@
 //    Unicode video/audio filenames across any Windows locale.
 const { childEnvironment } = require("./electron/privacy");
 const childProcess = require("node:child_process");
+const dialogueReview = require("./electron/dialogue-review");
 const fs = require("node:fs");
 const { downloadVerifiedFile, renameWithRetry, formatDownloadSize } = require("./electron/resumable-download");
 const os = require("node:os");
@@ -1785,6 +1786,52 @@ async function retryCrispWindows(rows, vad, language, attempt, workDir, hooks) {
   return rows.flatMap((row, index) => replacements.get(index) || [row]);
 }
 
+// In a Japanese transcript, recheck short, ambiguous utterances only near
+// an explicit switch to Chinese. Require agreement from two window sizes.
+async function checkLanguageSwitches(result, vad, duration, attempt, workDir, hooks) {
+  const indices = dialogueReview.languageWindows(result.segments);
+  if (!indices.length) return;
+  const readings = [];
+  for (const padding of [0.12, 0.32, 0.2]) {
+    if (hooks.isCancelled?.()) throw Object.assign(new Error("Task cancelled."), { cancelled: true });
+    const slices = indices.map(index => {
+      const row = result.segments[index];
+      const t0_cs = Math.max(0, Math.round(Math.max(row.start-padding, result.segments[index-1]?.end || 0)*100));
+      const t1_cs = Math.min(Math.floor(duration*100), Math.round(Math.min(row.end+padding, result.segments[index+1]?.start ?? duration)*100));
+      const sample = cs => Math.round(cs * vad.sample_rate/100);
+      return { start: sample(t0_cs), end: sample(t1_cs), t0_cs, t1_cs };
+    });
+    if (slices.some((s,i) => s.start >= s.end || (i && slices[i-1].end > s.start))) return;
+    const prefix = path.join(workDir,"switch-"+readings.length);
+    const args = [...attempt.args];
+    const languageAt = args.indexOf("-l");
+    if (languageAt >= 0) args[languageAt+1] = "zh";
+    else args.push("-l","zh");
+    args[args.indexOf("--vad-import")+1] = prefix+"-vad.json";
+    args[args.indexOf("-of")+1] = prefix;
+    fs.writeFileSync(prefix+"-vad.json", JSON.stringify({ crispasr_vad:{...vad,slices,num_slices:slices.length} }));
+    await spawnCrispAsr({ ...hooks, binary:attempt.binary, args });
+    const rows = JSON.parse(fs.readFileSync(prefix+".json","utf8")).transcription;
+    readings.push(alignCrispRetries(rows,slices));
+  }
+  let count = 0;
+  for (const [k,index] of indices.entries()) {
+    const row = result.segments[index];
+    const text = [[0,1],[1,2],[0,2]].map(([a,b]) =>
+      dialogueReview.confirmedMandarin(row.text, readings[a][k]?.text, readings[b][k]?.text)).find(Boolean);
+    if (!text) {
+      if (readings.every(pass => pass[k]?.text && pass[k].text !== row.text))
+        row.sourceReview = "可能有中日混说，两次复听未能确认，请核对";
+      continue;
+    }
+    row.rawSourceText = row.text;
+    row.text = text;
+    row.words = [{ text, start:row.start, end:row.end }];
+    count++;
+  }
+  hooks.onLog?.("中日混说：复听 " + indices.length + " 条，采用两次结果一致的 " + count + " 条。");
+}
+
 async function runCrispAsrTranscribe({
   retryWindows = false,
   dataDir,
@@ -1989,6 +2036,17 @@ async function runCrispAsrTranscribe({
       throw new Error("Cohere Transcribe 2 未识别出有效字幕内容。");
     }
 
+    if (reconciled.language === "ja" && vad && durationSec > 0) {
+      try {
+        await checkLanguageSwitches(reconciled, vad, durationSec, usedAttempt, workDir,
+          { onLog, trackProcess: trackAttempt, isCancelled, gpuOnly, spawn, platform });
+      } catch (error) {
+        if (error?.cancelled || isCancelled?.()) throw error;
+        onLog?.("中日混说复听未完成，保留原有转写：" + error.message);
+      }
+    }
+    if (isCancelled?.()) throw Object.assign(new Error("Task cancelled."), { cancelled: true });
+    dialogueReview.refineDialogue(reconciled, durationSec, onLog);
     const srtContent = formatSegmentsAsSrt(reconciled.segments);
     writeFileAtomicLocal(transcriptPath, srtContent);
 
@@ -2011,6 +2069,8 @@ async function runCrispAsrTranscribe({
         start: seg.start,
         end: seg.end,
         text: seg.text,
+        ...(seg.rawSourceText ? { rawSourceText: seg.rawSourceText } : {}),
+        ...(seg.sourceReview ? { sourceReview: seg.sourceReview } : {}),
         wordStart: seg.wordStart,
         wordEnd: seg.wordEnd,
         words: seg.words

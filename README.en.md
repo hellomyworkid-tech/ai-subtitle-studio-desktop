@@ -16,11 +16,11 @@
 
 **Development version 0.1.0**　Source is available under [GPL-3.0-only](LICENSE). See the [third-party notices](NOTICE.md) and [privacy guide](PRIVACY.md).
 
-**[Download the Windows x64 installer](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.5/AI-Subtitle-Studio-0.1.0-Translation-Review-x64.exe)** · 0.1.0 Beta 5 · [Release notes and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.5)
+**[Download the Windows x64 installer](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.6/AI-Subtitle-Studio-0.1.0-Whisper-Quality-x64.exe)** · 0.1.0 Beta 6 · [Release notes and SHA-256 checksum](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.6)
 
-Beta 5 uses nearby dialogue and speaker labels to guide local translation. You can map different spellings of a name to one translation. The app retries questionable lines and flags unresolved ones for review. This release also improves short replies at speaker changes and prevents exported subtitles from running past the end of a video.
+Beta 6 improves Japanese segmentation in Whisper XXL and handles short replies at speaker changes more accurately. It also reduces split Chinese words and repeated translations across adjacent subtitles. To use the new timing on an existing project, save a copy of your edits and run recognition again. For translation alone, you can bypass translation memory for one run.
 
-This installer is unsigned. Upgrading from Beta 1 through Beta 4 preserves models, runtimes and settings. The app automatically uses saved credentials on demand under the same Windows account.
+This installer is unsigned. Upgrading from Beta 1 through Beta 5 preserves models, runtimes and settings. The app automatically uses saved credentials on demand under the same Windows account.
 
 Let any installation in progress finish, then quit the app, including the tray instance. Run the new installer with the same destination and user scope. **Do not uninstall the previous version first.** A standalone uninstall removes the installation folder, including `data`.
 

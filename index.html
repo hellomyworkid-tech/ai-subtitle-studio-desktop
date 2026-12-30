@@ -694,7 +694,7 @@
                       <button class="secondary-button danger-soft" type="button" id="deleteLocalLlmButton">删除</button>
                     </div>
                     <p class="settings-note local-llm-field hidden" id="localLlmStatus">本地模型：正在检查</p>
-                    <small class="setting-inline-hint local-llm-field hidden">本地模型在本机运行，字幕内容不会上传。它只负责翻译，不做「识别文本校正」。切换到本地会保留已保存的云端配置。</small>
+                    <small class="setting-inline-hint local-llm-field hidden">翻译在本机完成。默认使用离线断句和术语检查，也可单独选择云端模型校正原文。</small>
                     <label>
                       <span>API Key</span>
                       <input id="llmApiKey" type="password" autocomplete="off" placeholder="sk-..." />
@@ -711,6 +711,10 @@
                     <label class="settings-check-option" id="llmSkipMusicTranslationOption">
                       <input id="llmSkipMusicTranslation" type="checkbox" />
                       <span>音乐段跳过翻译（保留原文）</span>
+                    </label>
+                    <label class="settings-check-option" title="只应用于下一次翻译或下一批任务。保留原有记忆，不读取旧进度。">
+                      <input id="ignoreTranslationMemory" type="checkbox" />
+                      <span>忽略翻译记忆，重新翻译（仅本次）</span>
                     </label>
                     <label>
                       <span>Base URL</span>
@@ -738,13 +742,26 @@
                       <input id="translationBatchSize" type="number" min="1" max="100" value="30" />
                     </label>
                     <label>
-                      <span>识别文本校正</span>
+                      <span>原文校正模型</span>
+                      <select id="correctionProvider">
+                        <option value="">跟随翻译（本地时仅离线整理）</option>
+                        <option value="gemini">Gemini</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="claude">Claude</option>
+                        <option value="openrouter">OpenRouter</option>
+                        <option value="openai-compatible">OpenAI Compatible</option>
+                        <option value="custom">Custom</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span>AI 校正强度</span>
                       <select id="asrCorrectionMode">
                         <option value="standard">标准校正</option>
                         <option value="conservative">保守校正</option>
                         <option value="off">关闭</option>
                       </select>
                     </label>
+                    <small class="setting-inline-hint" id="correctionHint"></small>
                   </div>
                   <label class="glossary-field">
                     <span>术语库</span>
@@ -1032,6 +1049,10 @@
           <h2 id="appConfirmTitle">需要确认</h2>
           <p id="appConfirmMessage"></p>
           <p class="app-modal-detail" id="appConfirmDetail"></p>
+          <label class="fresh-translation hidden" id="confirmFreshRow">
+            <input type="checkbox" id="confirmFreshTranslation" />
+            <span>忽略翻译记忆，重新翻译<small>本次不复用旧进度，不改动原有翻译记忆。中途停止后仍可继续。</small></span>
+          </label>
         </div>
         <div class="app-modal-actions">
           <button class="secondary-button" type="button" id="appConfirmSecondary">取消</button>

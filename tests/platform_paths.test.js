@@ -277,7 +277,7 @@ test("Windows: timing out a task kills grandchild processes too (parity with POS
 
 test("runFasterWhisperXxlAsr and killTimedOutChild use killProcessTree and server cleans up on Windows SIGINT", () => {
   const source = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
-  const xxlFn = source.match(/async function runFasterWhisperXxlAsr\([\s\S]*?\r?\n}\r?\n/)[0];
+  const xxlFn = source.match(/async function decodeXxlFiles\([\s\S]*?\r?\n}\r?\n/)[0];
   assert.doesNotMatch(xxlFn, /\bchild\.kill\(/, "runFasterWhisperXxlAsr should use killProcessTree instead of bare child.kill()");
   assert.match(xxlFn, /killProcessTree\(child\)/);
   const timeoutKillFn = source.match(/function killTimedOutChild\(child\) \{[\s\S]*?\r?\n}/)[0];

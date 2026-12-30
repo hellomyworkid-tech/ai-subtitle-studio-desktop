@@ -2495,6 +2495,20 @@ a.result-item:hover {
   font-weight: 400;
 }
 
+.fresh-translation {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  margin-top: 12px;
+  border-radius: 8px;
+  background: var(--st-surface);
+  border: 1px solid var(--st-border);
+  cursor: pointer;
+}
+.fresh-translation input { width: 16px; height: 16px; margin-top: 2px; flex-shrink: 0; accent-color: #e9ad37; }
+.fresh-translation small { display: block; opacity: .75; margin-top: 4px; line-height: 1.5; }
+
 .settings-grid .settings-check-option {
   flex-direction: row;
   align-items: center;

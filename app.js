@@ -251,6 +251,8 @@ const llmApiKey = document.querySelector("#llmApiKey");
 const llmNoApiKeyOption = document.querySelector("#llmNoApiKeyOption");
 const llmNoApiKey = document.querySelector("#llmNoApiKey");
 const llmSkipMusicTranslation = document.querySelector("#llmSkipMusicTranslation");
+const ignoreTranslationMemory = document.querySelector("#ignoreTranslationMemory");
+const confirmFreshTranslation = document.querySelector("#confirmFreshTranslation");
 const llmBaseUrl = document.querySelector("#llmBaseUrl");
 const llmModel = document.querySelector("#llmModel");
 const localLlmModel = document.querySelector("#localLlmModel");
@@ -263,6 +265,8 @@ const refreshLlmModelsButton = document.querySelector("#refreshLlmModelsButton")
 const targetLanguage = document.querySelector("#targetLanguage");
 const translationBatchSize = document.querySelector("#translationBatchSize");
 const asrCorrectionMode = document.querySelector("#asrCorrectionMode");
+const correctionProvider = document.querySelector("#correctionProvider");
+const correctionHint = document.querySelector("#correctionHint");
 const translationGlossary = document.querySelector("#translationGlossary");
 const settingsStatus = document.querySelector("#settingsStatus");
 const exportPanel = document.querySelector("#exportPanel");
@@ -560,6 +564,8 @@ function showAppConfirm(options = {}) {
       resolve(value);
     };
     activeAppConfirmFinish = finish;
+    document.querySelector("#confirmFreshRow")?.classList.toggle("hidden", options.freshTranslation == null);
+    if (confirmFreshTranslation) confirmFreshTranslation.checked = options.freshTranslation === true;
     const onAlternate = () => finish(options.alternateValue);
     const onPrimary = () => finish(true);
     const onSecondary = () => finish(false);
@@ -826,7 +832,7 @@ async function handleBatchPrimaryAction() {
     return;
   }
   if (activeWorkflowStep === "translate") {
-    if (batchItems.every((item) => itemTranslated(item))) {
+    if (!ignoreTranslationMemory.checked && batchItems.every((item) => itemTranslated(item))) {
       setWorkflowView("export");
       return;
     }
@@ -1542,7 +1548,7 @@ function updateBatchActionButtons() {
     return;
   }
   if (activeWorkflowStep === "translate") {
-    nextButton.textContent = anyTranslated ? (allTranslated ? "\u8fdb\u5165\u538b\u5236\u5bfc\u51fa" : "\u7ee7\u7eed\u6279\u91cf\u7ffb\u8bd1") : "\u5f00\u59cb\u6279\u91cf\u7ffb\u8bd1";
+    nextButton.textContent = ignoreTranslationMemory.checked ? "整批重新翻译" : anyTranslated ? (allTranslated ? "\u8fdb\u5165\u538b\u5236\u5bfc\u51fa" : "\u7ee7\u7eed\u6279\u91cf\u7ffb\u8bd1") : "\u5f00\u59cb\u6279\u91cf\u7ffb\u8bd1";
     nextButton.disabled = !anyRecognized || busy;
     return;
   }
@@ -2534,7 +2540,12 @@ async function runBatchRecognize({ restart = false } = {}) {
 }
 
 // Step 3 — AI correction (if enabled) + translation for every file.
-async function runBatchTranslate({ restart = false } = {}) {
+ignoreTranslationMemory.addEventListener("change", () => {
+  if (batchMode) updateBatchActionButtons();
+});
+
+async function runBatchTranslate({ restart = false, resume = false, fresh = ignoreTranslationMemory.checked,
+  freshItems = new Map() } = {}) {
   if (batchActive) {
     return;
   }
@@ -2552,14 +2563,23 @@ async function runBatchTranslate({ restart = false } = {}) {
     });
     return;
   }
-  resumeAction = (again) => runBatchTranslate({ restart: Boolean(again) });
+  const correction = correctionSettings(modelSettings);
+  const sendForCorrection = correction !== modelSettings && correction.correctionMode !== "off";
+  if (sendForCorrection && !await confirmBatchCorrection(correction)) return;
+  if (fresh && !resume && !await showAppConfirm({
+    title: "整批重新翻译", message: "将重新翻译这批任务，包括已有译文的项目。原有翻译记忆会保留。",
+    primaryText: "重新翻译", secondaryText: "取消"
+  })) return;
+  ignoreTranslationMemory.checked = false;
+  resumeAction = (again) => runBatchTranslate({ restart: Boolean(again), resume: !again, fresh,
+    freshItems: again ? new Map() : freshItems });
   const tgt = targetLanguage.value || "zh-CN";
   const subtitleStyle = getSubtitleStyleSettings();
   const correctionOn = modelSettings.correctionMode !== "off";
   await runBatchLoop({
     stepName: "翻译",
     restart,
-    isItemDone: (item) => itemTranslated(item),
+    isItemDone: (item) => itemTranslated(item) && (!fresh || freshItems.get(item.jobId) === "done"),
     processItem: async (item, { restart, setStep }) => {
       if (!itemRecognized(item)) {
         throw new Error("尚未识别字幕");
@@ -2576,12 +2596,12 @@ async function runBatchTranslate({ restart = false } = {}) {
         item.exportFile = "";
       }
       if (correctionOn && (restart || !item.corrected)) {
-        setStep("AI 校正");
+        setStep(isLocalModelProvider(correction.provider) ? "离线整理" : "AI 校正");
         const corrected = await batchFetch("/api/correct-transcript", {
           jobId: item.jobId,
           file: item.transcriptFile,
-          llmConfig: modelSettings,
-          mode: modelSettings.correctionMode,
+          llmConfig: correction,
+          mode: correction.correctionMode,
           restart
         });
         if (corrected.correctedTranscriptFile) {
@@ -2590,15 +2610,20 @@ async function runBatchTranslate({ restart = false } = {}) {
         item.corrected = true;
       }
       setStep("翻译");
+      const resumeFresh = fresh && resume && freshItems.get(item.jobId) === "started";
+      if (fresh) freshItems.set(item.jobId, "started");
       const translated = await batchFetch("/api/translate", {
         jobId: item.jobId,
         file: item.transcriptFile,
         targetLanguage: tgt,
         llmConfig: modelSettings,
         subtitleStyle,
+        ignoreTranslationMemory: fresh,
+        resumeFresh,
         restart
       });
       delete item.pendingTranslationRows;
+      if (fresh) freshItems.set(item.jobId, "done");
       item.exported = false;
       item.exportFile = "";
       item.translatedFile = translated.translatedFile || "";
@@ -3047,11 +3072,12 @@ localLlmModel?.addEventListener("change", () => {
 bindDownload(downloadLocalLlmButton, "localLlmStopButton", downloadLocalLlm);
 deleteLocalLlmButton?.addEventListener("click", deleteLocalLlm);
 
-[llmApiKey, llmNoApiKey, llmBaseUrl, llmModel, targetLanguage, translationBatchSize, asrCorrectionMode, translationGlossary, llmSkipMusicTranslation].forEach((control) => {
+[llmApiKey, llmNoApiKey, llmBaseUrl, llmModel, targetLanguage, translationBatchSize, asrCorrectionMode, correctionProvider, translationGlossary, llmSkipMusicTranslation].forEach((control) => {
   if (!control) {
     return;
   }
   const onModelEdit = () => {
+    if ([correctionProvider, asrCorrectionMode, llmModel].includes(control)) updateCorrectionFields();
     lastLlmConfigError = "";
     if (control === llmBaseUrl || control === llmApiKey || control === llmNoApiKey) {
       clearLlmModelOptions();
@@ -3849,8 +3875,7 @@ async function transcribeAudio(options = {}) {
   }
 }
 
-async function correctTranscriptIfEnabled(controller = activeTaskController, restart = false) {
-  const modelSettings = getModelSettings();
+async function correctTranscriptIfEnabled(controller = activeTaskController, restart = false, modelSettings = correctionSettings(getModelSettings())) {
   if (modelSettings.correctionMode === "off") {
     return;
   }
@@ -3859,8 +3884,9 @@ async function correctTranscriptIfEnabled(controller = activeTaskController, res
     throw new Error("\u5df2\u542f\u7528 AI \u6821\u6b63\uff0c\u8bf7\u5148\u914d\u7f6e API Key\uff0c\u6216\u5c06\u201c\u8bc6\u522b\u6587\u672c\u6821\u6b63\u201d\u6539\u4e3a\u5173\u95ed");
   }
 
-  taskStatus.textContent = "\u6b63\u5728 AI \u6821\u6b63";
-  taskDetail.textContent = "\u6b63\u5728\u5148\u6574\u7406\u65ad\u53e5\uff0c\u518d\u57fa\u4e8e\u4e0a\u4e0b\u6587\u6821\u6b63\u8bc6\u522b\u6587\u672c";
+  const offline = isLocalModelProvider(modelSettings.provider);
+  taskStatus.textContent = offline ? "正在离线整理字幕" : "正在 AI 校正";
+  taskDetail.textContent = offline ? "核对说话人边界和显示时间，保留识别稿。" : "使用 " + modelSettings.model + " 整理断句并校正原文。";
   try {
     const response = await fetch("/api/correct-transcript", {
       method: "POST",
@@ -3885,7 +3911,7 @@ async function correctTranscriptIfEnabled(controller = activeTaskController, res
       loadRecentJobs();
     }
     await loadSubtitles(currentTranscriptFile);
-    taskStatus.textContent = result.warning ? "\u65ad\u53e5\u5df2\u6574\u7406" : "\u6821\u6b63\u5b8c\u6210";
+    taskStatus.textContent = offline ? "离线整理完成" : result.warning ? "断句已整理" : "校正完成";
     taskDetail.textContent = result.warning
       ? `Corrected SRT: ${result.correctedTranscriptFile} / AI \u6821\u6b63\u5df2\u4fdd\u5b58 ${result.correctedCount || 0} \u6761\uff0c\u5269\u4f59 ${result.pendingCount || 0} \u6761\u53ef\u4ece\u4e2d\u65ad\u5904\u7ee7\u7eed`
       : `Corrected SRT: ${result.correctedTranscriptFile}`;
@@ -3951,10 +3977,16 @@ async function translateSubtitles(options = {}) {
   }
 
   const local = isLocalModelProvider(modelSettings.provider);
-  const offerCorrection = options.force && !local && modelSettings.correctionMode !== "off";
+  const correction = correctionSettings(modelSettings);
+  const independent = correction !== modelSettings && correction.correctionMode !== "off";
+  const offerCorrection = options.force && !isLocalModelProvider(correction.provider) && correction.correctionMode !== "off";
+  if (independent && !options.skipCorrection && !options.force && !await validateCorrectionProfile(correction)) return;
+  const resume = options.resuming === true;
   const confirmed = await showAppConfirm({
+    freshTranslation: resume ? undefined : Boolean(options.force || options.restart || ignoreTranslationMemory.checked),
     title: options.force ? "重新翻译" : "开始智能翻译",
-    message: local ? "本地模型会在本机翻译字幕，字幕内容不会上传。"
+    message: independent && !options.skipCorrection ? correctionDisclosure(correction, local, options.force)
+      : local ? "本地模型会在本机翻译字幕，字幕内容不会上传。"
       : "字幕文本将发送给当前配置的翻译服务。",
     detail: !options.force ? "" : offerCorrection
       ? "仅重译会保留当前转写原文。重新校正会从识别稿开始，可能覆盖手动修改的校正稿。两种操作都会更新译文。"
@@ -3966,15 +3998,18 @@ async function translateSubtitles(options = {}) {
     tone: "warning"
   });
   if (!confirmed) return;
+  const fresh = resume ? options.fresh : confirmFreshTranslation.checked;
+  ignoreTranslationMemory.checked = false;
   if (options.force) {
     const recorrect = offerCorrection && confirmed === "recorrect";
+    if (recorrect && independent && !await validateCorrectionProfile(correction)) return;
     options = { ...options, skipCorrection: !recorrect, restart: recorrect };
   }
 
   const controller = beginTask(currentJobId);
   // A resumed translation-only run must still use the selected transcript.
   // Only the original force action or an explicit restart resets progress.
-  resumeAction = (restart) => translateSubtitles({ restart: Boolean(restart), skipCorrection: options.skipCorrection });
+  resumeAction = (restart) => translateSubtitles({ restart: Boolean(restart), skipCorrection: options.skipCorrection, fresh, resuming: !restart });
   if (options.force || options.restart) {
     currentExportFile = null;
     currentStyledSubtitleFile = null;
@@ -4003,7 +4038,7 @@ async function translateSubtitles(options = {}) {
     if (!options.skipCorrection && !keepHandEditedCorrection) {
       editedCorrectedTranscriptFile = null;
       try {
-        await correctTranscriptIfEnabled(controller, options.restart);
+        await correctTranscriptIfEnabled(controller, options.restart, correction);
         await loadSubtitles(currentTranscriptFile);
         taskStatus.textContent = text.translating;
         taskDetail.textContent = "\u6821\u6b63\u5b8c\u6210\uff0c\u6b63\u5728\u5206\u6279\u7ffb\u8bd1\u5b57\u5e55";
@@ -4048,6 +4083,8 @@ async function translateSubtitles(options = {}) {
         targetLanguage: targetLanguage.value || "zh-CN",
         llmConfig: modelSettings,
         subtitleStyle: getSubtitleStyleSettings(),
+        ignoreTranslationMemory: fresh,
+        resumeFresh: fresh && resume,
         restart: Boolean(options.restart || options.force)
       })
     });
@@ -4248,6 +4285,7 @@ function renderSubtitles(segments, count, pendingRows = []) {
       end: segment.end || "",
       sourceText: segment.sourceText || "",
       translatedText: segment.translatedText || "",
+      sourceReview: String(segment.sourceReview || ""),
       translationReview: String(segment.translationReview || ""),
       speaker: Number.isInteger(parsedSpeaker) && parsedSpeaker >= 0 ? parsedSpeaker : null,
       lowConfidence: Boolean(segment.lowConfidence),
@@ -4584,6 +4622,12 @@ function buildSubtitleRow(segment, index) {
   });
   const sourceCell = createEditableCell(segment.sourceText || "", "\u539f\u6587", (value) => {
     currentSubtitleSegments[index].sourceText = value;
+    if (segment.sourceReview && value) {
+      segment.sourceReview = "";
+      sourceCell.classList.remove("needs-review");
+      sourceCell.title = "";
+      renderSubtitleSpeakerFilters();
+    }
     cacheSubtitleRowHeight(index, row);
     row.classList.toggle(
       "is-source-edited",
@@ -4593,6 +4637,10 @@ function buildSubtitleRow(segment, index) {
       updateLiveSubtitlePreviews();
     }
   });
+  if (segment.sourceReview) {
+    sourceCell.classList.add("needs-review");
+    sourceCell.title = "原文待复核 · " + segment.sourceReview;
+  }
   if (segment.music) {
     const badge = document.createElement("span");
     badge.className = "music-badge";
@@ -7573,6 +7621,9 @@ function applyModelSettings(saved) {
   applyProviderFields(provider, settings);
   targetLanguage.value = normalizeTargetLanguage(settings.targetLanguage);
   asrCorrectionMode.value = normalizeCorrectionMode(settings.correctionMode);
+  correctionProvider.value = Object.hasOwn(providerDefaults, settings.correctionProvider) && settings.correctionProvider !== "local"
+    ? settings.correctionProvider : "";
+  updateCorrectionFields();
   translationGlossary.value = settings.glossary || "";
   if (llmSkipMusicTranslation) llmSkipMusicTranslation.checked = settings.skipMusicTranslation === true;
   updateLlmConfigAlert();
@@ -7583,7 +7634,7 @@ function applyModelSettings(saved) {
 // correction and connection tests must receive just the active provider.
 function modelSettingsSnapshot() {
   const { useSavedApiKey, ...settings } = getModelSettings();
-  return { ...settings, providerProfiles: Object.fromEntries(inactiveModelProfiles) };
+  return { ...settings, correctionProvider: correctionProvider.value || "", providerProfiles: Object.fromEntries(inactiveModelProfiles) };
 }
 
 function saveModelSettings() {
@@ -7671,6 +7722,58 @@ function getModelSettings() {
     glossary: translationGlossary.value.trim(),
     skipMusicTranslation: Boolean(llmSkipMusicTranslation && llmSkipMusicTranslation.checked)
   };
+}
+
+// Snapshot the chosen connection before confirmation. Never send translation
+// credentials or the entire inactive profile collection to the corrector.
+function correctionSettings(translation) {
+  const provider = correctionProvider?.value;
+  if (!provider || !Object.hasOwn(providerDefaults, provider) || provider === "local" ||
+      provider === translation.provider || translation.correctionMode === "off") return translation;
+  const saved = inactiveModelProfiles.get(provider) || {};
+  const defaults = providerDefaults[provider];
+  const baseUrl = saved.baseUrl || defaults.baseUrl;
+  const noApiKey = isModelNoApiKeyEnabled({ provider, noApiKey: saved.noApiKey });
+  const apiKey = noApiKey ? "" : saved.apiKey || "";
+  return {
+    provider, baseUrl, noApiKey, apiKey, model: saved.model || defaults.model,
+    useSavedApiKey: !noApiKey && !apiKey && hasSavedCredential(provider, baseUrl),
+    targetLanguage: translation.targetLanguage, glossary: translation.glossary,
+    batchSize: saved.batchSize || 10, correctionMode: translation.correctionMode
+  };
+}
+
+function updateCorrectionFields() {
+  const source = correctionProvider?.value || llmProvider.value;
+  const offline = source === "local";
+  asrCorrectionMode.disabled = offline;
+  asrCorrectionMode.closest("label")?.classList.toggle("hidden", offline);
+  asrCorrectionMode.title = offline ? "离线整理不需要 AI 校正" : "";
+  if (!correctionHint) return;
+  const model = source === llmProvider.value ? llmModel.value : inactiveModelProfiles.get(source)?.model;
+  correctionHint.textContent = offline ? "离线整理保留在本机。要使用其他模型校正，请先在供应商处配置，再选为原文校正模型。"
+    : asrCorrectionMode.value === "off" ? "已关闭 AI 校正，保留识别分段。"
+    : "校正将发送原文给 " + source + "（" + (model || providerDefaults[source]?.model || "请先配置模型") + "）。使用该供应商已保存的连接。";
+}
+
+function correctionDisclosure(profile, local, optional = false) {
+  return (optional ? "选择重新校正时，" : "") + "字幕原文将发送给 " + profile.provider +
+    "（" + profile.model + "）校正。" + (local ? "翻译在本机完成。" : "译文由所选翻译服务生成。");
+}
+
+async function validateCorrectionProfile(profile) {
+  const problem = getModelConfigProblem(profile);
+  if (!problem) return true;
+  await showAppConfirm({title:"校正模型配置不完整", message:profile.provider + " · " + problem,
+    detail:"请在翻译设置中切换到该供应商完成配置，再切回翻译模型。也可以改用跟随翻译。",
+    primaryText:"知道了",secondaryText:"取消"});
+  return false;
+}
+
+async function confirmBatchCorrection(profile) {
+  if (!await validateCorrectionProfile(profile)) return false;
+  return showAppConfirm({title:"确认批量校正",message:correctionDisclosure(profile, isLocalModelProvider(llmProvider.value)),
+    primaryText:"继续",secondaryText:"取消"});
 }
 
 function isLocalModelProvider(provider) {
@@ -7968,12 +8071,7 @@ function updateLlmProviderFields() {
   for (const field of document.querySelectorAll(".local-llm-field")) {
     field.classList.toggle("hidden", !local);
   }
-  // The local model only translates: its correction setting means nothing,
-  // but keeps its value for the cloud providers.
-  if (asrCorrectionMode) {
-    asrCorrectionMode.disabled = local;
-    asrCorrectionMode.title = local ? "本地模型只负责翻译，不做识别文本校正" : "";
-  }
+  updateCorrectionFields();
   if (local) {
     renderLocalLlmStatus();
   }
@@ -8689,7 +8787,7 @@ function renderSubtitleSpeakerFilters() {
     }
   }
   subtitleSpeakerFilters.innerHTML = "";
-  const needsReview = currentSubtitleSegments.filter(seg => seg.translationReview).length;
+  const needsReview = currentSubtitleSegments.filter(seg => seg.sourceReview || seg.translationReview).length;
   if (counts.size < 2 && !needsReview && subtitleSpeakerFilter !== "review") {
     return;
   }
@@ -8733,7 +8831,7 @@ function renderSubtitleTableFromCurrentSegments() {
   if (query || speakerFilter !== "all") {
     const indices = [];
     currentSubtitleSegments.forEach((segment, index) => {
-      if (speakerFilter === "review" ? !segment.translationReview :
+      if (speakerFilter === "review" ? !segment.translationReview && !segment.sourceReview :
           speakerFilter !== "all" && String(segment.speaker) !== speakerFilter) return;
       if (query) {
         const hay = `${segment.id || ""} ${segment.sourceText || ""} ${segment.translatedText || ""}`;

@@ -17,11 +17,11 @@
 
 **开发版 0.1.0**　[源码许可](LICENSE) · [构建说明](#构建桌面应用) · [数据与隐私](PRIVACY.md) · [第三方声明](NOTICE.md)
 
-**[下载 Windows x64 安装包](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.5/AI-Subtitle-Studio-0.1.0-Translation-Review-x64.exe)** · 0.1.0 Beta 5 · [更新说明与 SHA-256 校验文件](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.5)
+**[下载 Windows x64 安装包](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/download/v0.1.0-beta.6/AI-Subtitle-Studio-0.1.0-Whisper-Quality-x64.exe)** · 0.1.0 Beta 6 · [更新说明与 SHA-256 校验文件](https://github.com/hellomyworkid-tech/ai-subtitle-studio-desktop/releases/tag/v0.1.0-beta.6)
 
-Beta 5 的本地翻译会参考前后对白和说话人信息，支持为同一人名设置多种写法。程序会单独重译可疑字幕，仍有疑问的条目可在「待复核」中查看。本版还改进了换人时的短句拆分，修复了导出字幕超出视频时长的问题。
+Beta 6 改进了 Whisper XXL 的日语断句和说话人切换处的短对白处理，减少中文译文断词和相邻字幕重复。要在旧任务中使用新的断句方式，请先另存校对结果，再重新识别。仅需重译时，可勾选「忽略翻译记忆，重新翻译（仅本次）」。
 
-安装包未签名。从 Beta 1 至 Beta 4 升级时，请先等正在安装的任务结束，退出程序（包括系统托盘），沿用原目录和安装范围[直接覆盖安装](#windows-覆盖升级)。**请勿先卸载旧版**。升级会保留模型、环境和设置。
+安装包未签名。从 Beta 1 至 Beta 5 升级时，请先等正在安装的任务结束，退出程序（包括系统托盘），沿用原目录和安装范围[直接覆盖安装](#windows-覆盖升级)。**请勿先卸载旧版**。升级会保留模型、环境和设置。
 
 ## 字幕工作流
 
