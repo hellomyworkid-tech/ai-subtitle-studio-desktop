@@ -173,7 +173,7 @@ check("T3", "Retranslation with a different model should not return all old tran
   u.run(`currentTranscriptFile="data/transcripts/test.srt"; currentJobId="retranslate";
     currentStage="translated"; currentSubtitleSegments=rows;
     getModelSettings=()=>({provider:"openai-compatible", noApiKey:true, autoGlossary:false, model:"new", correctionMode:"off",batchSize:10});
-    getModelConfigProblem=()=>""; showAppConfirm=async()=>true;`);
+    getModelConfigProblem=()=>"";`);
   let sent;
   u.sandbox.fetch = async (url, init) => {
     if (url === "/api/translate") {
@@ -182,7 +182,14 @@ check("T3", "Retranslation with a different model should not return all old tran
     }
     return reply({});
   };
-  await u.page.listeners("#retranslateButton").click[0]();
+  // Drive the real dialog. Its checkbox differentiates a one-time fresh
+  // comparison from a restart that intentionally reuses translation memory.
+  const pending = u.page.listeners("#retranslateButton").click[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(u.page.element("#confirmFreshTranslation").checked, true);
+  u.page.listeners("#appConfirmPrimary").click.at(-1)();
+  await pending;
+  assert.equal(sent?.ignoreTranslationMemory, true);
   assert.ok(sent, "no translation request captured");
   // Use a real temporary transcript and the server's progress/memory code.
   // Only the external model is replaced. Count actual requests per model.
@@ -195,22 +202,24 @@ check("T3", "Retranslation with a different model should not return all old tran
     const content = JSON.stringify([{ id:1, translatedText:model === "old" ? "旧译。" : "新译。" }]);
     return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status:200 });
   };
-  async function translate(model, restart) {
+  async function translate(model, flags = {}) {
     let status, body;
     const res = { writeHead(n) { status = n; }, end(data) { body = JSON.parse(data); } };
     await srv.handleTranslateLocked({ headers:{} }, res, {
-      ...sent, file:job.transcriptFile, jobId:job.id, restart,
+      ...sent, file:job.transcriptFile, jobId:job.id, ...flags,
       llmConfig:{ ...sent.llmConfig, model, baseUrl:"http://example.invalid/v1" }
     });
     assert.equal(status, 200, JSON.stringify(body));
     return body.segments[0].translatedText;
   }
   try {
-    const first = await translate("old", false);
-    const result = await translate(sent.llmConfig.model, sent.restart);
-    const resumed = await translate("new", false);
-    return [first === "旧译。" && result === "新译。" && result === resumed && calls.join(",") === "old,new",
-      { restart:sent.restart, calls, first, result, resumed }];
+    const normal = { restart:false, ignoreTranslationMemory:false, resumeFresh:false };
+    const first = await translate("old", normal);
+    const result = await translate(sent.llmConfig.model);
+    // Completion removes the fresh checkpoint. A normal run should still read the original memory.
+    const preserved = await translate("old", normal);
+    return [first === "旧译。" && result === "新译。" && preserved === first && calls.join(",") === "old,new",
+      { restart:sent.restart, fresh:sent.ignoreTranslationMemory, calls, first, result, preserved }];
   } finally { global.fetch = nativeFetch; }
 });
 

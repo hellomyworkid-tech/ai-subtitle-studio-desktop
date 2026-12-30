@@ -1192,6 +1192,16 @@ async function handleTranscribeLocked(req, res, payload, job) {
       result = await runBuiltinAsr(builtinBackend);
     }
 
+    if (builtinBackend === "mlx" && asrConfig.wordTimestamps) {
+      try {
+        const count = await refineMlxTranscript({ transcriptPath, transcriptJsonPath, taskId, jobId: job.id,
+          audioPath: job.audioPath, model: resolveWhisperModelForRuntime(asrConfig.model, "mlx") });
+        if (count) result = { ...result, segmentCount: count };
+      } catch (error) {
+        if (isTaskCancelled(taskId)) throw error;
+        appendTaskLog(taskId, "MLX Whisper 逐词复核未完成，保留识别稿。");
+      }
+    }
     job.transcriptPath = transcriptPath;
     job.transcriptJsonPath = transcriptJsonPath;
     job.asrConfig = stripAsrConfigSecrets(asrConfig);
@@ -2461,7 +2471,7 @@ async function translateJob(req, res, payload, targetLanguage, llmConfig) {
     });
     transcriptPath = preparedTranscript.transcriptPath;
     sourceSegments = preparedTranscript.segments;
-    keepWordTimes = preparedTranscript.sidecar?.xxlWordTiming === true;
+    keepWordTimes = whisperTiming.hasWordTiming(preparedTranscript.sidecar);
   } catch (error) {
     return sendJson(res, 502, {
       error: error.message || "Failed to prepare subtitle sentences before translation.",
@@ -2704,7 +2714,7 @@ async function handleCorrectTranscript(req, res) {
     // Same deterministic readability split as the translation flow,
     // limited to sentence mode (llmConfig.readabilitySplit === false opts out).
     if (loadedTranscript.sidecar?.sentenceMode === true && llmConfig?.readabilitySplit !== false) {
-      correctedSegments = splitSegmentsForReadability(correctedSegments, { taskId, useWordTimes: loadedTranscript.sidecar.xxlWordTiming === true });
+      correctedSegments = splitSegmentsForReadability(correctedSegments, { taskId, useWordTimes: whisperTiming.hasWordTiming(loadedTranscript.sidecar) });
     }
     setTaskProgress(
       taskId,
@@ -2720,7 +2730,7 @@ async function handleCorrectTranscript(req, res) {
     // Same readability split as the success branch, so a partial/failed run
     // still writes cues that respect the sentence-mode length limits.
     if (loadedTranscript.sidecar?.sentenceMode === true && llmConfig?.readabilitySplit !== false) {
-      correctedSegments = splitSegmentsForReadability(correctedSegments, { taskId, useWordTimes: loadedTranscript.sidecar.xxlWordTiming === true });
+      correctedSegments = splitSegmentsForReadability(correctedSegments, { taskId, useWordTimes: whisperTiming.hasWordTiming(loadedTranscript.sidecar) });
     }
     appendTaskLog(taskId, `AI correction paused with saved progress: ${correctedCount}/${sentenceSegments.length} corrected, ${pendingCount} pending. ${warning}`);
   }
@@ -2877,7 +2887,7 @@ async function ensureSemanticTranscriptForTranslation(transcriptPath, job = null
   // long to read; split them at punctuation-safe boundaries. Deterministic
   // (no LLM), text-conserving, opt out with llmConfig.readabilitySplit === false.
   if (sentenceMode && llmConfig?.readabilitySplit !== false) {
-    preparedSegments = splitSegmentsForReadability(preparedSegments, { taskId, useWordTimes: loadedTranscript.sidecar.xxlWordTiming === true });
+    preparedSegments = splitSegmentsForReadability(preparedSegments, { taskId, useWordTimes: whisperTiming.hasWordTiming(loadedTranscript.sidecar) });
   }
 
   const artifacts = getSemanticTranscriptArtifacts(transcriptPath);
@@ -3026,6 +3036,7 @@ function writeCorrectedTranscriptSidecar(sidecarPath, sourceSidecar, correctedSe
     schema: "ai-subtitle-studio.transcript.v1",
     ...(sourceSidecar?.engine ? { engine: String(sourceSidecar.engine) } : {}),
     ...(sourceSidecar?.xxlWordTiming ? { xxlWordTiming: true } : {}),
+    ...(sourceSidecar?.mlxWordTiming ? { mlxWordTiming: true } : {}),
     language: String(sourceSidecar?.language || ""),
     languageProbability: sourceSidecar?.languageProbability || 0,
     duration: sourceSidecar?.duration || (segments.at(-1)?.end || 0),
@@ -3103,6 +3114,7 @@ function writeSemanticTranscriptSidecar(sidecarPath, sourceSidecar, semanticSegm
     schema: "ai-subtitle-studio.transcript.v1",
     ...(sourceSidecar?.engine ? { engine: String(sourceSidecar.engine) } : {}),
     ...(sourceSidecar?.xxlWordTiming ? { xxlWordTiming: true } : {}),
+    ...(sourceSidecar?.mlxWordTiming ? { mlxWordTiming: true } : {}),
     language: String(sourceSidecar?.language || ""),
     languageProbability: sourceSidecar?.languageProbability || 0,
     duration: sourceSidecar?.duration || (segments.at(-1)?.end || 0),
@@ -4829,6 +4841,68 @@ function cleanXxlCueText(text) {
   );
 }
 
+// Run the same local review for both Whisper backends, using only a
+// complete model already on disk. Missing weights leave a review marker.
+async function reviewWhisper(timed, { model, audioPath, device, taskId, jobId }) {
+  const checks = whisperTiming.refineJapanese(timed, loadRuntimeProtectedTerms());
+  if (!checks.length) return;
+  let answers = [];
+  try {
+    const pythonPath = resolvePython();
+    const mlx = device === "mlx";
+    const required = mlx ? ["config.json", "weights.npz"] : ["model.bin"];
+    if (pythonPath && path.isAbsolute(model) && required.every(file => fs.existsSync(path.join(model, file)))) {
+      appendTaskLog(taskId, "Whisper 正在本机复听 " + checks.length + " 处可能切换语言的短句。");
+      const clips = checks.map(i => [timed.segments[i].start, timed.segments[i].end]);
+      const cudaRuntimeDir = device === "cuda" ? getCudaRuntimeDir() : "";
+      const review = await runPython(pythonPath, [path.join(scriptsDir, "whisper_review.py"),
+        model, audioPath, JSON.stringify(clips), mlx ? "mlx" : cudaRuntimeDir ? "cuda" : "cpu"],
+      { taskId, jobId, preserveTaskProgress: true, cudaRuntimeDir, timeoutMs: 120000,
+        ...(mlx ? { env: { HF_HUB_OFFLINE: "1" }, inference: { name: "MLX Whisper · 短句复听" } } : {}) });
+      answers = review.answers;
+      appendTaskLog(taskId, "Whisper 短句复听完成（" + review.device + "）。");
+    }
+  } catch (error) {
+    if (isTaskCancelled(taskId)) throw error;
+    appendTaskLog(taskId, "本地复听不可用，相关短句已标记待复核。");
+  }
+  whisperTiming.applyListening(timed, checks, answers);
+}
+
+function mlxTranscriptSrt(rows) {
+  return rows.map((row, i) => [
+    i + 1,
+    formatSrtTime(Math.round(row.start * 1000)) + " --> " + formatSrtTime(Math.round(row.end * 1000)),
+    row.sourceText, ""
+  ].join("\n")).join("\n");
+}
+
+async function refineMlxTranscript({ transcriptPath, transcriptJsonPath, model, audioPath, taskId, jobId }) {
+  const original = fs.readFileSync(transcriptPath, "utf8");
+  const payload = JSON.parse(fs.readFileSync(transcriptJsonPath, "utf8"));
+  const timed = whisperTiming.fromMlx(payload);
+  // Never apply a previous job's timing data to a newly written SRT.
+  if (!timed || mlxTranscriptSrt(payload.segments).trim() !== original.replace(/\r\n/g, "\n").trim()) {
+    appendTaskLog(taskId, "MLX Whisper 逐词时间与原稿未能完整对应，保留原分段。");
+    return null;
+  }
+  await reviewWhisper(timed, { model, audioPath, taskId, jobId, device: "mlx" });
+  if (isTaskCancelled(taskId)) throw new Error("Task cancelled.");
+  const padded = whisperTiming.finish(timed, timed.duration);
+  timed.segments = timed.segments.map(({ text, ...row }) => ({ ...row, sourceText: text }));
+  const srt = mlxTranscriptSrt(timed.segments);
+  const sidecar = JSON.stringify(timed);
+  if (srt !== original) writeFileAtomic(transcriptPath, srt);
+  try {
+    writeFileAtomic(transcriptJsonPath, sidecar);
+  } catch (error) {
+    if (srt !== original) writeFileAtomic(transcriptPath, original);
+    throw error;
+  }
+  appendTaskLog(taskId, "MLX Whisper 逐词分段完成，共 " + timed.segments.length + " 条，延长 " + padded + " 条短字幕。");
+  return timed.segments.length;
+}
+
 async function runFasterWhisperXxlAsr({ job, asrConfig, xxl, transcriptPath, transcriptJsonPath, taskId, gpuInfo }) {
   const audioPath = job.audioPath;
   const outputDir = fs.mkdtempSync(path.join(transcriptDir, ".xxl-"));
@@ -4989,28 +5063,8 @@ async function decodeXxlFiles({ job, asrConfig, xxl, transcriptPath, transcriptJ
     timed = null;
   }
   if (timed) {
-    const checks = whisperTiming.refineJapanese(timed, loadRuntimeProtectedTerms());
-    if (checks.length) {
-      let answers = [];
-      try {
-        const pythonPath = resolvePython();
-        const model = path.join(xxl.modelDir, "faster-whisper-" + xxl.modelId);
-        if (pythonPath && path.isAbsolute(model) && fs.existsSync(path.join(model, "model.bin"))) {
-          appendTaskLog(taskId, "Whisper 正在本机复听 " + checks.length + " 处可能切换语言的短句。");
-          const clips = checks.map(i=>[timed.segments[i].start,timed.segments[i].end]);
-          const cudaRuntimeDir = asrConfig.device === "cuda" ? getCudaRuntimeDir() : "";
-          const review = await runPython(pythonPath, [path.join(scriptsDir, "whisper_review.py"),
-            model, audioPath, JSON.stringify(clips), cudaRuntimeDir ? "cuda" : "cpu"],
-          { taskId, jobId:job.id, preserveTaskProgress:true, cudaRuntimeDir, timeoutMs:120000 });
-          answers = review.answers;
-          appendTaskLog(taskId, "Whisper 短句复听完成（" + review.device + "）。");
-        }
-      } catch (e) {
-        if (isTaskCancelled(taskId)) throw e;
-        appendTaskLog(taskId, "本地复听不可用，相关短句已标记待复核。");
-      }
-      whisperTiming.applyListening(timed, checks, answers);
-    }
+    await reviewWhisper(timed, { model: path.join(xxl.modelDir, "faster-whisper-" + xxl.modelId),
+      audioPath, device: asrConfig.device, taskId, jobId: job.id });
     const padded = whisperTiming.finish(timed,audioDurationSeconds);
     segments = timed.segments.map(row=>({start:formatSrtTime(Math.round(row.start*1000)),
       end:formatSrtTime(Math.round(row.end*1000)),sourceText:row.text}));
@@ -11724,7 +11778,7 @@ function tagSegmentsWithDominantSpeaker(segments, turns) {
 // character timestamps keep the time estimate.
 function isWhisperSentenceSidecar(sidecar) {
   const engine = String(sidecar?.engine || "");
-  return /^whisper-.+-sentence$/.test(engine) || engine === "cohere-crispasr" || sidecar?.xxlWordTiming === true;
+  return /^whisper-.+-sentence$/.test(engine) || engine === "cohere-crispasr" || whisperTiming.hasWordTiming(sidecar);
 }
 
 // Word boundaries inside a cue as { offset, leftEndMs, rightStartMs, gapMs },
@@ -11925,7 +11979,7 @@ function splitSegmentsAtSpeakerTurns(segments, sidecar = null, options = {}) {
     const wordBoundaries = isWhisperSentenceSidecar(sidecar)
       ? collectCueWordBoundaries(sidecar.words, startMs, endMs, chars)
       : null;
-    if (sidecar?.xxlWordTiming && !wordBoundaries) {
+    if (whisperTiming.hasWordTiming(sidecar) && !wordBoundaries) {
       // The source may have been corrected since decoding. Guessing by
       // character ratio here would sever words or move a reply backwards.
       result.push(segment);
@@ -21979,6 +22033,7 @@ function sendJson(res, status, payload) {
 }
 
 module.exports = {
+  refineMlxTranscript,
   handleSpeakerModelStatus,
   handleDownloadSpeakerModel,
   handleInstallCuda,

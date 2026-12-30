@@ -112,6 +112,55 @@ function parseTiming(payload, duration, clean, ignore) {
   return {language,segments,words,xxlWordTiming:true};
 }
 
+// MLX emits already cleaned sentences and a single word array. Keep MLX's
+// own text and indices: rebuilding from raw words can resurrect a filtered
+// hallucination or erase spacing between Latin words.
+function fromMlx(payload) {
+  if (payload?.engine !== "whisper-mlx-sentence" || payload.config?.wordTimestamps !== true ||
+      !Array.isArray(payload.words) || !Array.isArray(payload.segments) || !payload.segments.length ||
+      !Number.isFinite(payload.duration) || payload.duration <= 0) return null;
+  const { language, words, duration } = payload;
+  const segments = [];
+  let previousEnd = 0;
+  for (const row of payload.segments) {
+    const { wordStart, wordEnd, sourceText, start, end } = row;
+    if (typeof sourceText !== "string" || !sourceText.trim() ||
+        !Number.isInteger(wordStart) || !Number.isInteger(wordEnd) ||
+        wordStart < previousEnd || wordEnd <= wordStart || wordEnd > words.length ||
+        !Number.isFinite(start) || !Number.isFinite(end) || start < (segments.at(-1)?.end ?? 0) ||
+        end <= start || end > duration + 0.001) return null;
+    previousEnd = wordEnd;
+    const span = words.slice(wordStart, wordEnd);
+    let last = start;
+    for (const word of span) {
+      if (!word?.text || !Number.isFinite(word.start) || !Number.isFinite(word.end) ||
+          word.start < last - 0.001 || word.end <= word.start || word.end > end + 0.001) return null;
+      last = word.end;
+    }
+    if (compact(span.map(w => w.text).join("")) !== compact(sourceText)) return null;
+    const { sourceText: text, ...metadata } = row;
+    // Never divide a prepared display string by a character ratio. A gap
+    // may be split only when the original characters line up with the words.
+    if (language !== "ja" || row.music || span.map(w => w.text).join("") !== text) {
+      segments.push({ ...metadata, id: segments.length + 1, text });
+      continue;
+    }
+    let offset = wordStart;
+    splitWords(span, language, part => {
+      const next = offset + part.length;
+      segments.push({ ...metadata, id: segments.length + 1, text: part.map(w => w.text).join(""),
+        wordStart: offset, wordEnd: next, start: offset === wordStart ? start : part[0].start,
+        end: next === wordEnd ? end : part.at(-1).end });
+      offset = next;
+    });
+  }
+  return { ...payload, segments, mlxWordTiming: true };
+}
+
+function hasWordTiming(payload) {
+  return payload?.xxlWordTiming === true || payload?.mlxWordTiming === true;
+}
+
 // Require a domain-specific construction in the same sentence or nearby
 // dialogue. Do not replace homophones globally. Preserve the original in
 // the sidecar and mark each change for review in the editor.
@@ -151,7 +200,7 @@ function refineJapanese(result, protectedTerms=[]) {
     }
   }
   for (const [i,row] of segments.entries()) {
-    if (protectedTerms.some(t=>t && row.text.includes(t))) continue;
+    if (row.music || protectedTerms.some(t=>t && row.text.includes(t))) continue;
     const context=segments.slice(Math.max(0,i-3),i+4).filter(s=>s.start<row.end+13 && s.end>row.start-13).map(s=>s.text).join("\n");
     for (const [pattern,target,required,excluded] of rules) {
       if (!required.test(context) || excluded?.test(context)) continue;
@@ -165,7 +214,7 @@ function refineJapanese(result, protectedTerms=[]) {
   return languageWindows(segments).filter(i=>{
     const row=segments[i];
     const scores=words.slice(row.wordStart,row.wordEnd).map(w=>w.probability).filter(Number.isFinite);
-    return !row.rawSourceText && !protectedTerms.some(t=>t && row.text.includes(t)) &&
+    return !row.music && !row.rawSourceText && !protectedTerms.some(t=>t && row.text.includes(t)) &&
       scores.length && scores.reduce((s,v)=>s+v,0)/scores.length < .60;
   }).slice(0,4);
 }
@@ -173,11 +222,11 @@ function refineJapanese(result, protectedTerms=[]) {
 // Speaker clusters can extend a fraction of a second past a question.
 // Only use the answering speaker when timing and the next turn support it.
 function checkReplies(result, turns) {
-  if (!result.xxlWordTiming || result.language!=="ja") return;
+  if (!hasWordTiming(result) || result.language!=="ja") return;
   const rows=result.segments;
   for (let i=1;i<rows.length-1;i++) {
     const prev=rows[i-1],r=rows[i],next=rows[i+1];
-    if (!/[？?]$/u.test(prev.text) || !/^(?:はい|いえ|いいえ|ううん|ええ)[。！!]?$/u.test(r.text) ||
+    if (!/[？?]$/u.test(prev.sourceText ?? prev.text) || !/^(?:はい|いえ|いいえ|ううん|ええ)[。！!]?$/u.test(r.sourceText ?? r.text) ||
         !Number.isInteger(prev.speaker) || !Number.isInteger(next.speaker) || prev.speaker!==r.speaker ||
         next.speaker===prev.speaker || r.start-prev.end>.35 || next.start-r.end>1.1) continue;
     const finish=result.words[r.wordEnd-1]?.end;
@@ -213,4 +262,4 @@ function finish(result,duration) {
   return padBriefCues(rows,duration);
 }
 
-module.exports={parseTiming,refineJapanese,applyListening,finish,timedParts,checkReplies};
+module.exports={fromMlx,hasWordTiming,parseTiming,refineJapanese,applyListening,finish,timedParts,checkReplies};
